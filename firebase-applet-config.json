@@ -3,6 +3,7 @@
   "appId": "1:66070613907:web:e8a696838a72e57d3e6266",
   "apiKey": "AIzaSyCxOwHE86Zu1ODmz9-hAusCOTDOvPIy2ls",
   "authDomain": "dev-task-n4cnq.firebaseapp.com",
+  "firestoreDatabaseId": "ai-studio-geoorigin-d40e011d-0d0c-48be-bc8b-cf5bd565edbf",
   "storageBucket": "dev-task-n4cnq.firebasestorage.app",
   "messagingSenderId": "66070613907",
   "measurementId": "",

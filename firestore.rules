@@ -1,0 +1,281 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 6 && id.size() <= 80 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidInventionId(id) {
+      return id is string && id.size() >= 2 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_\\-äöüÄÖÜß]+$');
+    }
+
+    function isValidDateId(date) {
+      return date is string &&
+        date.size() == 10 &&
+        date.matches('^20[2-9][0-9]-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$');
+    }
+
+    function isValidVisitorHash(h) {
+      return h is string && h.size() == 16 && h.matches('^[a-f0-9]{16}$');
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        (request.auth.token.email == 'linus.klitzner@gmail.com' &&
+          request.auth.token.email_verified == true)
+      );
+    }
+
+    function isCounterValue(v) {
+      return v is int && v >= 0 && v <= 10000000;
+    }
+
+    function isBoundedIncrement(nextVal, prevVal) {
+      return nextVal is int && prevVal is int && nextVal >= prevVal && nextVal <= prevVal + 1;
+    }
+
+    function isValidDailySubmission(data, date, playerId) {
+      return data.keys().hasAll(['date', 'playerId', 'totalScore', 'totalAttempts', 'solvedCount', 'submittedAt']) &&
+        data.keys().hasOnly(['date', 'playerId', 'totalScore', 'totalAttempts', 'solvedCount', 'submittedAt']) &&
+        data.date is string &&
+        data.date == date &&
+        isValidDateId(data.date) &&
+        data.playerId is string &&
+        data.playerId == playerId &&
+        isValidId(data.playerId) &&
+        data.totalScore is int &&
+        data.totalScore >= 0 &&
+        data.totalScore <= 600 &&
+        data.totalAttempts is int &&
+        data.totalAttempts >= 0 &&
+        data.totalAttempts <= 35 &&
+        data.solvedCount is int &&
+        data.solvedCount >= 0 &&
+        data.solvedCount <= 5 &&
+        data.submittedAt is timestamp &&
+        data.submittedAt == request.time;
+    }
+
+    function isValidDailyAnalytics(data, date) {
+      return data.keys().hasAll([
+          'date',
+          'pageViews',
+          'guesses',
+          'solvedRounds',
+          'failedRounds',
+          'hintsUsed',
+          'sharesOpened',
+          'sharesDownloaded',
+          'hubOpens',
+          'mobileViews',
+          'desktopViews',
+          'lightViews',
+          'darkViews'
+        ]) &&
+        data.keys().hasOnly([
+          'date',
+          'pageViews',
+          'guesses',
+          'solvedRounds',
+          'failedRounds',
+          'hintsUsed',
+          'sharesOpened',
+          'sharesDownloaded',
+          'hubOpens',
+          'mobileViews',
+          'desktopViews',
+          'lightViews',
+          'darkViews'
+        ]) &&
+        data.date is string &&
+        data.date == date &&
+        isValidDateId(data.date) &&
+        isCounterValue(data.pageViews) &&
+        isCounterValue(data.guesses) &&
+        isCounterValue(data.solvedRounds) &&
+        isCounterValue(data.failedRounds) &&
+        isCounterValue(data.hintsUsed) &&
+        isCounterValue(data.sharesOpened) &&
+        isCounterValue(data.sharesDownloaded) &&
+        isCounterValue(data.hubOpens) &&
+        isCounterValue(data.mobileViews) &&
+        isCounterValue(data.desktopViews) &&
+        isCounterValue(data.lightViews) &&
+        isCounterValue(data.darkViews);
+    }
+
+    function isValidDailyVisitor(data, date, visitorHash) {
+      return data.keys().hasAll(['date', 'visitorHash', 'firstSeenAt']) &&
+        data.keys().hasOnly(['date', 'visitorHash', 'firstSeenAt']) &&
+        data.date is string &&
+        data.date == date &&
+        isValidDateId(data.date) &&
+        data.visitorHash is string &&
+        data.visitorHash == visitorHash &&
+        isValidVisitorHash(data.visitorHash) &&
+        data.firstSeenAt is timestamp &&
+        data.firstSeenAt == request.time;
+    }
+
+    function isValidInventionStat(data, inventionId) {
+      return data.keys().hasAll(['inventionId', 'guesses', 'solved', 'failed', 'hints']) &&
+        data.keys().hasOnly(['inventionId', 'guesses', 'solved', 'failed', 'hints']) &&
+        data.inventionId is string &&
+        data.inventionId == inventionId &&
+        isValidInventionId(data.inventionId) &&
+        isCounterValue(data.guesses) &&
+        isCounterValue(data.solved) &&
+        isCounterValue(data.failed) &&
+        isCounterValue(data.hints);
+    }
+
+    function isValidAdminUser(data) {
+      return data.keys().hasAll(['email', 'createdAt']) &&
+        data.keys().hasOnly(['email', 'createdAt']) &&
+        data.email is string &&
+        data.email.size() >= 3 &&
+        data.email.size() <= 160 &&
+        data.createdAt is timestamp;
+    }
+
+    match /dailyDays/{date}/submissions/{playerId} {
+      allow get: if isValidDateId(date) && isValidId(playerId);
+      allow list: if isValidDateId(date) &&
+        resource.data.date == date &&
+        resource.data.totalScore is int;
+      allow create: if isValidDateId(date) &&
+        isValidId(playerId) &&
+        isValidDailySubmission(incoming(), date, playerId);
+      allow update: if isValidDateId(date) &&
+        isValidId(playerId) &&
+        isValidDailySubmission(incoming(), date, playerId) && (
+          isAdmin() || (
+            incoming().date == existing().date &&
+            incoming().playerId == existing().playerId &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'totalScore',
+              'totalAttempts',
+              'solvedCount',
+              'submittedAt'
+            ])
+          )
+        );
+      allow delete: if isAdmin();
+    }
+
+    match /analyticsDaily/{date} {
+      allow get, list: if isAdmin();
+      allow create: if isValidDateId(date) &&
+        isValidDailyAnalytics(incoming(), date) &&
+        incoming().pageViews <= 1 &&
+        incoming().guesses <= 1 &&
+        incoming().solvedRounds <= 1 &&
+        incoming().failedRounds <= 1 &&
+        incoming().hintsUsed <= 1 &&
+        incoming().sharesOpened <= 1 &&
+        incoming().sharesDownloaded <= 1 &&
+        incoming().hubOpens <= 1 &&
+        incoming().mobileViews <= 1 &&
+        incoming().desktopViews <= 1 &&
+        incoming().lightViews <= 1 &&
+        incoming().darkViews <= 1;
+      allow update: if isValidDateId(date) &&
+        isValidDailyAnalytics(incoming(), date) && (
+          isAdmin() || (
+            incoming().date == existing().date &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'pageViews',
+              'guesses',
+              'solvedRounds',
+              'failedRounds',
+              'hintsUsed',
+              'sharesOpened',
+              'sharesDownloaded',
+              'hubOpens',
+              'mobileViews',
+              'desktopViews',
+              'lightViews',
+              'darkViews'
+            ]) &&
+            isBoundedIncrement(incoming().pageViews, existing().pageViews) &&
+            isBoundedIncrement(incoming().guesses, existing().guesses) &&
+            isBoundedIncrement(incoming().solvedRounds, existing().solvedRounds) &&
+            isBoundedIncrement(incoming().failedRounds, existing().failedRounds) &&
+            isBoundedIncrement(incoming().hintsUsed, existing().hintsUsed) &&
+            isBoundedIncrement(incoming().sharesOpened, existing().sharesOpened) &&
+            isBoundedIncrement(incoming().sharesDownloaded, existing().sharesDownloaded) &&
+            isBoundedIncrement(incoming().hubOpens, existing().hubOpens) &&
+            isBoundedIncrement(incoming().mobileViews, existing().mobileViews) &&
+            isBoundedIncrement(incoming().desktopViews, existing().desktopViews) &&
+            isBoundedIncrement(incoming().lightViews, existing().lightViews) &&
+            isBoundedIncrement(incoming().darkViews, existing().darkViews)
+          )
+        );
+      allow delete: if isAdmin();
+
+      match /visitors/{visitorHash} {
+        allow get, list: if isAdmin();
+        allow create: if isValidDateId(date) &&
+          isValidVisitorHash(visitorHash) &&
+          exists(/databases/$(database)/documents/analyticsDaily/$(date)) &&
+          isValidDailyVisitor(incoming(), date, visitorHash);
+        allow update: if isAdmin() &&
+          isValidDateId(date) &&
+          isValidVisitorHash(visitorHash) &&
+          isValidDailyVisitor(incoming(), date, visitorHash);
+        allow delete: if isAdmin();
+      }
+    }
+
+    match /analyticsInventions/{inventionId} {
+      allow get, list: if isAdmin();
+      allow create: if isValidInventionId(inventionId) &&
+        isValidInventionStat(incoming(), inventionId) &&
+        incoming().guesses <= 1 &&
+        incoming().solved <= 1 &&
+        incoming().failed <= 1 &&
+        incoming().hints <= 1;
+      allow update: if isValidInventionId(inventionId) &&
+        isValidInventionStat(incoming(), inventionId) && (
+          isAdmin() || (
+            incoming().inventionId == existing().inventionId &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'guesses',
+              'solved',
+              'failed',
+              'hints'
+            ]) &&
+            isBoundedIncrement(incoming().guesses, existing().guesses) &&
+            isBoundedIncrement(incoming().solved, existing().solved) &&
+            isBoundedIncrement(incoming().failed, existing().failed) &&
+            isBoundedIncrement(incoming().hints, existing().hints)
+          )
+        );
+      allow delete: if isAdmin();
+    }
+
+    match /admins/{uid} {
+      allow get: if isSignedIn() && (request.auth.uid == uid || isAdmin());
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && isValidAdminUser(incoming());
+      allow delete: if isAdmin();
+    }
+  }
+}

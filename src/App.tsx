@@ -71,6 +71,15 @@ import {
   loadActiveDuel,
   saveActiveDuel,
 } from './utils/duel';
+import {
+  getBerlinTodayDate,
+  submitDayStatsFirestore,
+  trackEventFirestore,
+} from './lib/firestoreStats';
+
+function isStaticGitHubHost(): boolean {
+  return typeof window !== 'undefined' && window.location.hostname.endsWith('github.io');
+}
 
 const MAX_ATTEMPTS = 7;
 const STORAGE_DAY_PREFIX = 'erfunden_wo_day_v1_';
@@ -430,6 +439,7 @@ export default function App() {
 
   // Sync server today date once on load (preserving activeDate if user launched from a duel link for another day)
   useEffect(() => {
+    if (isStaticGitHubHost()) return;
     let mounted = true;
     fetch('/api/today')
       .then((res) => (res.ok ? res.json() : null))
@@ -475,19 +485,30 @@ export default function App() {
     (event: TrackEventName, inventionId?: string) => {
       try {
         const device = typeof window !== 'undefined' && window.innerWidth < 768 ? 'mobile' : 'desktop';
-        fetch('/api/track', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            event,
-            date: activeDate,
-            visitorId: playerId,
-            inventionId,
-            device,
-            theme,
-          }),
-          keepalive: true,
+        trackEventFirestore({
+          event,
+          date: activeDate,
+          visitorId: playerId,
+          inventionId,
+          device,
+          theme,
         }).catch(() => {});
+
+        if (!isStaticGitHubHost()) {
+          fetch('/api/track', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              event,
+              date: activeDate,
+              visitorId: playerId,
+              inventionId,
+              device,
+              theme,
+            }),
+            keepalive: true,
+          }).catch(() => {});
+        }
       } catch {
         // non-blocking analytics
       }
@@ -596,29 +617,59 @@ export default function App() {
 
     let cancelled = false;
     setStatsLoading(true);
-    fetch('/api/submit-day', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        date: activeDate,
-        playerId,
-        totalScore,
-        totalAttempts: totalAttemptsUsed,
-        solvedCount,
-      }),
+
+    submitDayStatsFirestore({
+      date: activeDate,
+      playerId,
+      totalScore,
+      totalAttempts: totalAttemptsUsed,
+      solvedCount,
     })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((stats: DayStatsResponse | null) => {
+      .then((stats) => {
         if (!cancelled && stats) {
           setDayStats(stats);
         }
       })
       .catch(() => {
-        // ignore network errors
+        // Fallback to backend API if available on non-static host
+        if (!isStaticGitHubHost()) {
+          return fetch('/api/submit-day', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              date: activeDate,
+              playerId,
+              totalScore,
+              totalAttempts: totalAttemptsUsed,
+              solvedCount,
+            }),
+          })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((stats: DayStatsResponse | null) => {
+              if (!cancelled && stats) {
+                setDayStats(stats);
+              }
+            })
+            .catch(() => {});
+        }
       })
       .finally(() => {
         if (!cancelled) setStatsLoading(false);
       });
+
+    if (!isStaticGitHubHost()) {
+      fetch('/api/submit-day', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          date: activeDate,
+          playerId,
+          totalScore,
+          totalAttempts: totalAttemptsUsed,
+          solvedCount,
+        }),
+      }).catch(() => {});
+    }
 
     return () => {
       cancelled = true;
@@ -1094,15 +1145,20 @@ export default function App() {
                 }}
                 onViewSolutions={() => handleGoToRound(0)}
                 onRefreshToday={() => {
-                  fetch('/api/today')
-                    .then((res) => (res.ok ? res.json() : null))
-                    .then((data) => {
-                      if (data?.today && typeof data.today === 'string') {
-                        setTodayDate(data.today);
-                        setActiveDate(data.today);
-                      }
-                    })
-                    .catch(() => {});
+                  const localBerlin = getBerlinTodayDate();
+                  setTodayDate(localBerlin);
+                  setActiveDate(localBerlin);
+                  if (!isStaticGitHubHost()) {
+                    fetch('/api/today')
+                      .then((res) => (res.ok ? res.json() : null))
+                      .then((data) => {
+                        if (data?.today && typeof data.today === 'string') {
+                          setTodayDate(data.today);
+                          setActiveDate(data.today);
+                        }
+                      })
+                      .catch(() => {});
+                  }
                 }}
               />
         ) : showOverview ? (
@@ -1146,9 +1202,13 @@ export default function App() {
                         : `von ${formatNumberLocale(dayStats.totalPlayers, lang)} ${
                             dayStats.totalPlayers === 1 ? 'Spieler' : 'Spielern'
                           }`
+                      : statsLoading
+                      ? isEn
+                        ? 'Calculating…'
+                        : 'Wird ermittelt'
                       : isEn
-                      ? 'Calculating…'
-                      : 'Wird ermittelt'}
+                      ? 'Unavailable'
+                      : 'Nicht verfügbar'}
                   </div>
                 </div>
               </div>
@@ -1167,9 +1227,15 @@ export default function App() {
                   isDark={theme === 'dark'}
                   lang={lang}
                 />
-              ) : (
+              ) : statsLoading ? (
                 <div className="flex h-40 items-center justify-center text-xs text-[#6B7280] dark:text-[#9CA3AF]">
                   {isEn ? 'Loading real player statistics…' : 'Echte Spielerdaten werden geladen…'}
+                </div>
+              ) : (
+                <div className="flex h-32 items-center justify-center rounded-xl border border-dashed border-[#E6E2DA] dark:border-[#2C323E] bg-[#FAF9F6] dark:bg-[#111317] px-4 text-center text-xs text-[#6B7280] dark:text-[#9CA3AF]">
+                  {isEn
+                    ? 'Global rankings are temporarily unavailable here. Your daily score & streak are saved locally.'
+                    : 'Globale Rangliste hier aktuell nicht erreichbar – deine Punkte & Serie sind lokal gespeichert.'}
                 </div>
               )}
 

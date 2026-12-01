@@ -1,0 +1,164 @@
+{
+  "entities": {
+    "DailySubmission": {
+      "title": "DailySubmission",
+      "description": "Anonymous daily completion score submitted by a GeoOrigin player for live ranking and distribution.",
+      "type": "object",
+      "properties": {
+        "date": {
+          "type": "string",
+          "pattern": "^20[2-9][0-9]-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$",
+          "minLength": 10,
+          "maxLength": 10
+        },
+        "playerId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "minLength": 6,
+          "maxLength": 80
+        },
+        "totalScore": {
+          "type": "integer"
+        },
+        "totalAttempts": {
+          "type": "integer"
+        },
+        "solvedCount": {
+          "type": "integer"
+        },
+        "submittedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "date",
+        "playerId",
+        "totalScore",
+        "totalAttempts",
+        "solvedCount",
+        "submittedAt"
+      ]
+    },
+    "DailyAnalytics": {
+      "title": "DailyAnalytics",
+      "description": "Aggregated daily anonymous traffic and gameplay interaction counters visible only to the owner.",
+      "type": "object",
+      "properties": {
+        "date": {
+          "type": "string",
+          "pattern": "^20[2-9][0-9]-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$",
+          "minLength": 10,
+          "maxLength": 10
+        },
+        "pageViews": { "type": "integer" },
+        "guesses": { "type": "integer" },
+        "solvedRounds": { "type": "integer" },
+        "failedRounds": { "type": "integer" },
+        "hintsUsed": { "type": "integer" },
+        "sharesOpened": { "type": "integer" },
+        "sharesDownloaded": { "type": "integer" },
+        "hubOpens": { "type": "integer" },
+        "mobileViews": { "type": "integer" },
+        "desktopViews": { "type": "integer" },
+        "lightViews": { "type": "integer" },
+        "darkViews": { "type": "integer" }
+      },
+      "required": [
+        "date",
+        "pageViews",
+        "guesses",
+        "solvedRounds",
+        "failedRounds",
+        "hintsUsed",
+        "sharesOpened",
+        "sharesDownloaded",
+        "hubOpens",
+        "mobileViews",
+        "desktopViews",
+        "lightViews",
+        "darkViews"
+      ]
+    },
+    "DailyVisitor": {
+      "title": "DailyVisitor",
+      "description": "Deduplicated salted daily visitor marker under analyticsDaily/{date}/visitors.",
+      "type": "object",
+      "properties": {
+        "date": {
+          "type": "string",
+          "pattern": "^20[2-9][0-9]-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$",
+          "minLength": 10,
+          "maxLength": 10
+        },
+        "visitorHash": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{16}$",
+          "minLength": 16,
+          "maxLength": 16
+        },
+        "firstSeenAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["date", "visitorHash", "firstSeenAt"]
+    },
+    "InventionStat": {
+      "title": "InventionStat",
+      "description": "Per-invention gameplay counters visible only to the owner.",
+      "type": "object",
+      "properties": {
+        "inventionId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "minLength": 2,
+          "maxLength": 64
+        },
+        "guesses": { "type": "integer" },
+        "solved": { "type": "integer" },
+        "failed": { "type": "integer" },
+        "hints": { "type": "integer" }
+      },
+      "required": ["inventionId", "guesses", "solved", "failed", "hints"]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Authorized owner admin record.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["email", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/dailyDays/{date}/submissions/{playerId}": {
+      "schema": { "$ref": "#/entities/DailySubmission" },
+      "description": "Anonymous completed daily score records partitioned by Berlin YYYY-MM-DD date."
+    },
+    "/analyticsDaily/{date}": {
+      "schema": { "$ref": "#/entities/DailyAnalytics" },
+      "description": "Owner-only daily analytics counters."
+    },
+    "/analyticsDaily/{date}/visitors/{visitorHash}": {
+      "schema": { "$ref": "#/entities/DailyVisitor" },
+      "description": "Owner-only unique visitor hashes per day."
+    },
+    "/analyticsInventions/{inventionId}": {
+      "schema": { "$ref": "#/entities/InventionStat" },
+      "description": "Owner-only invention guess/solve/hint counters."
+    },
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Owner admin allowlist documents."
+    }
+  }
+}

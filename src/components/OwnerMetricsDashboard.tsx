@@ -18,8 +18,9 @@ import {
 } from 'lucide-react';
 import { FULL_INVENTIONS, getLocalizedInvention } from '../data/inventions';
 import { AppLanguage, formatNumberLocale } from '../i18n/translations';
-import { signInWithPopup, signOut } from 'firebase/auth';
+import { onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
 import { auth, googleAuthProvider } from '../lib/firebase';
+import { AdminMetricsData, fetchAdminMetricsFirestore } from '../lib/firestoreStats';
 
 interface OwnerMetricsDashboardProps {
   adminToken: string | null;
@@ -34,60 +35,7 @@ interface AdminStatusResponse {
   authenticated: boolean;
 }
 
-interface DailySeriesPoint {
-  date: string;
-  pageViews: number;
-  uniqueVisitors: number;
-  completedPlayers: number;
-  avgScore: number;
-  guesses: number;
-  solvedRounds: number;
-  hintsUsed: number;
-  sharesOpened: number;
-}
-
-interface InventionStatPoint {
-  id: string;
-  guesses: number;
-  solved: number;
-  failed: number;
-  hints: number;
-  solveRate: number | null;
-}
-
-interface AdminMetricsResponse {
-  generatedAt: string;
-  today: string;
-  authMode: 'env' | 'claimed' | 'google';
-  summary: {
-    totalPageViews: number;
-    todayPageViews: number;
-    totalUniqueVisitors: number;
-    todayUniqueVisitors: number;
-    totalCompletedDays: number;
-    todayCompletedDays: number;
-    avgDailyScore: number;
-    avgSolvedPerDay: number;
-    completionRatePercent: number;
-    totalGuesses: number;
-    totalSolvedRounds: number;
-    totalFailedRounds: number;
-    totalHintsUsed: number;
-    totalSharesOpened: number;
-    totalSharesDownloaded: number;
-    totalHubOpens: number;
-  };
-  devices: {
-    mobile: number;
-    desktop: number;
-  };
-  themes: {
-    light: number;
-    dark: number;
-  };
-  dailySeries: DailySeriesPoint[];
-  topInventions: InventionStatPoint[];
-}
+type AdminMetricsResponse = AdminMetricsData;
 
 function formatCompactDay(dateStr: string, lang: AppLanguage): string {
   const parts = dateStr.split('-').map(Number);
@@ -98,6 +46,14 @@ function formatCompactDay(dateStr: string, lang: AppLanguage): string {
   return `${String(parts[2]).padStart(2, '0')}.${String(parts[1]).padStart(2, '0')}.`;
 }
 
+function isFirebaseJwtToken(token: string | null): boolean {
+  return Boolean(token && token.split('.').length === 3);
+}
+
+function isStaticGitHubHost(): boolean {
+  return typeof window !== 'undefined' && window.location.hostname.endsWith('github.io');
+}
+
 export const OwnerMetricsDashboard: React.FC<OwnerMetricsDashboardProps> = ({
   adminToken,
   lang = 'de',
@@ -106,12 +62,16 @@ export const OwnerMetricsDashboard: React.FC<OwnerMetricsDashboardProps> = ({
 }) => {
   const isEn = lang === 'en';
   const [status, setStatus] = useState<AdminStatusResponse | null>(null);
+  const [serverAuthAvailable, setServerAuthAvailable] = useState<boolean | null>(null);
   const [statusLoading, setStatusLoading] = useState(true);
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [authSubmitting, setAuthSubmitting] = useState(false);
+  const [googleUserEmail, setGoogleUserEmail] = useState<string | null>(
+    () => auth.currentUser?.email || null
+  );
 
   const [metrics, setMetrics] = useState<AdminMetricsResponse | null>(null);
   const [metricsLoading, setMetricsLoading] = useState(false);
@@ -124,30 +84,90 @@ export const OwnerMetricsDashboard: React.FC<OwnerMetricsDashboardProps> = ({
 
   const loadStatus = useCallback(async () => {
     setStatusLoading(true);
+    if (isStaticGitHubHost()) {
+      setServerAuthAvailable(false);
+      setStatus(null);
+      setStatusLoading(false);
+      return;
+    }
+
     try {
       const headers: Record<string, string> = {};
       if (adminToken) {
         headers.Authorization = `Bearer ${adminToken}`;
       }
       const res = await fetch('/api/admin/status', { headers });
-      if (res.ok) {
+      const contentType = res.headers.get('content-type') || '';
+      if (res.ok && contentType.includes('application/json')) {
         const data = (await res.json()) as AdminStatusResponse;
+        setServerAuthAvailable(true);
         setStatus(data);
-        if (adminToken && !data.authenticated) {
+        if (adminToken && !isFirebaseJwtToken(adminToken) && !data.authenticated) {
           onSetAdminToken(null);
         }
+      } else {
+        setServerAuthAvailable(false);
+        setStatus(null);
       }
     } catch {
-      setAuthError(isEn ? 'Failed to connect to server.' : 'Verbindung zum Server fehlgeschlagen.');
+      setServerAuthAvailable(false);
+      setStatus(null);
     } finally {
       setStatusLoading(false);
     }
-  }, [adminToken, isEn, onSetAdminToken]);
+  }, [adminToken, onSetAdminToken]);
+
+  // Keep Firebase Google session synced automatically (e.g. on page reload)
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (user) => {
+      setGoogleUserEmail(user?.email || null);
+      if (user) {
+        try {
+          const idToken = await user.getIdToken();
+          onSetAdminToken(idToken);
+        } catch {
+          // ignore token retrieval error
+        }
+      }
+    });
+    return () => unsub();
+  }, [onSetAdminToken]);
 
   const loadMetrics = useCallback(
     async (tokenToUse: string) => {
       setMetricsLoading(true);
       setMetricsError(null);
+
+      // Prefer serverless Firestore metrics whenever authenticated via Firebase Google Auth
+      if (auth.currentUser || isFirebaseJwtToken(tokenToUse)) {
+        try {
+          const data = await fetchAdminMetricsFirestore();
+          setMetrics(data);
+          return;
+        } catch (error) {
+          const rawMsg = error instanceof Error ? error.message : String(error);
+          const isPermDenied = rawMsg.toLowerCase().includes('insufficient permissions');
+          if (isPermDenied) {
+            const signedEmail = auth.currentUser?.email;
+            signOut(auth).catch(() => {});
+            onSetAdminToken(null);
+            setMetrics(null);
+            setAuthError(
+              isEn
+                ? `This Google account (${signedEmail || 'unknown'}) is not authorized as owner. Please sign in with linus.klitzner@gmail.com.`
+                : `Dieses Google-Konto (${signedEmail || 'unbekannt'}) ist nicht als Inhaber autorisiert. Bitte melde dich mit linus.klitzner@gmail.com an.`
+            );
+            return;
+          }
+          setMetricsError(
+            isEn ? 'Failed to load metrics from Firestore.' : 'Metriken konnten nicht aus Firestore geladen werden.'
+          );
+          return;
+        } finally {
+          setMetricsLoading(false);
+        }
+      }
+
       try {
         const res = await fetch('/api/admin/metrics', {
           headers: { Authorization: `Bearer ${tokenToUse}` },
@@ -192,7 +212,7 @@ export const OwnerMetricsDashboard: React.FC<OwnerMetricsDashboardProps> = ({
     }
   }, [adminToken, loadMetrics]);
 
-  const isFirstRunSetup = Boolean(status && !status.configured && !status.claimed);
+  const isFirstRunSetup = Boolean(serverAuthAvailable && status && !status.configured && !status.claimed);
 
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -247,28 +267,51 @@ export const OwnerMetricsDashboard: React.FC<OwnerMetricsDashboardProps> = ({
     setAuthSubmitting(true);
     try {
       const cred = await signInWithPopup(auth, googleAuthProvider);
+      setGoogleUserEmail(cred.user.email || null);
       const idToken = await cred.user.getIdToken();
       onSetAdminToken(idToken);
       await loadStatus();
-    } catch {
-      setAuthError(
-        isEn
-          ? 'Google sign-in was cancelled or failed.'
-          : 'Google-Anmeldung wurde abgebrochen oder ist fehlgeschlagen.'
-      );
+    } catch (err: unknown) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code)
+          : '';
+      if (code === 'auth/unauthorized-domain') {
+        const host = typeof window !== 'undefined' ? window.location.hostname : 'geoorigin.github.io';
+        setAuthError(
+          isEn
+            ? `Domain "${host}" is not yet authorized in Firebase Auth. Add "${host}" under Firebase Console → Authentication → Settings → Authorized domains.`
+            : `Die Domain „${host}“ ist in Firebase Auth noch nicht freigeschaltet. Füge „${host}“ in der Firebase Console unter Authentication → Einstellungen → Autorisierte Domains hinzu.`
+        );
+      } else if (code === 'auth/popup-blocked') {
+        setAuthError(
+          isEn
+            ? 'The sign-in popup was blocked by your browser. Please allow popups for this site.'
+            : 'Das Anmelde-Popup wurde vom Browser blockiert. Bitte erlaube Popups für diese Seite.'
+        );
+      } else if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        setAuthError(isEn ? 'Google sign-in was cancelled.' : 'Google-Anmeldung wurde abgebrochen.');
+      } else {
+        setAuthError(
+          isEn
+            ? 'Google sign-in failed. Please try again.'
+            : 'Google-Anmeldung ist fehlgeschlagen. Bitte versuche es erneut.'
+        );
+      }
     } finally {
       setAuthSubmitting(false);
     }
   };
 
   const handleLogout = async () => {
-    if (adminToken) {
+    if (adminToken && serverAuthAvailable) {
       fetch('/api/admin/logout', {
         method: 'POST',
         headers: { Authorization: `Bearer ${adminToken}` },
       }).catch(() => {});
     }
     signOut(auth).catch(() => {});
+    setGoogleUserEmail(null);
     onSetAdminToken(null);
     setMetrics(null);
     await loadStatus();
@@ -330,6 +373,14 @@ export const OwnerMetricsDashboard: React.FC<OwnerMetricsDashboardProps> = ({
             </div>
           ) : (
             <div className="mt-4 space-y-3.5">
+              {serverAuthAvailable === false && (
+                <div className="rounded-xl border border-[#E6E2DA] dark:border-[#2C323E] bg-[#FAF9F6] dark:bg-[#111317] p-3 text-xs leading-relaxed text-[#474D54] dark:text-[#CBD5E1]">
+                  {isEn
+                    ? 'On GitHub Pages there is no local password server — sign in directly with your authorized owner Google account (linus.klitzner@gmail.com).'
+                    : 'Auf GitHub Pages gibt es keinen eigenen Passwort-Server – melde dich hier direkt mit deinem freigeschalteten Inhaber-Google-Konto (linus.klitzner@gmail.com) an.'}
+                </div>
+              )}
+
               <button
                 type="button"
                 onClick={handleGoogleSignIn}
@@ -342,120 +393,136 @@ export const OwnerMetricsDashboard: React.FC<OwnerMetricsDashboardProps> = ({
                     d="M12 10.2v3.9h5.5c-.2 1.3-1.5 3.9-5.5 3.9-3.3 0-6-2.7-6-6s2.7-6 6-6c1.9 0 3.1.8 3.9 1.5l2.6-2.5C16.8 3.4 14.6 2.5 12 2.5 6.8 2.5 2.5 6.8 2.5 12s4.3 9.5 9.5 9.5c5.5 0 9.1-3.8 9.1-9.2 0-.6-.1-1.1-.2-1.6H12z"
                   />
                 </svg>
-                {isEn ? 'Sign in with Google' : 'Mit Google anmelden'}
+                {authSubmitting
+                  ? isEn
+                    ? 'Signing in…'
+                    : 'Anmeldung läuft…'
+                  : isEn
+                  ? 'Sign in with Google'
+                  : 'Mit Google anmelden'}
               </button>
 
-              <div className="flex items-center gap-2 text-[11px] text-[#94A3B8]">
-                <span className="h-px flex-1 bg-[#EFECE4] dark:bg-[#262B35]" />
-                <span>{isEn ? 'or password' : 'oder mit Passwort'}</span>
-                <span className="h-px flex-1 bg-[#EFECE4] dark:bg-[#262B35]" />
-              </div>
-
-              <form onSubmit={handleAuthSubmit} className="space-y-3.5">
-              {isFirstRunSetup ? (
-                <div className="rounded-xl border border-[#F59E0B]/30 bg-[#FFFBEB] dark:bg-[#2A2215] p-3 text-xs leading-relaxed text-[#78350F] dark:text-[#FDE68A]">
-                  {isEn ? (
-                    <>
-                      <strong>First-time setup:</strong> Choose your personal owner password once
-                      (min. 6 characters) to protect your traffic and game metrics. Alternatively,
-                      you can configure <code>ADMIN_PASSCODE</code> in Secrets.
-                    </>
-                  ) : (
-                    <>
-                      <strong>Ersteinrichtung:</strong> Lege einmalig dein persönliches Passwort fest
-                      (mind. 6 Zeichen). Danach sind deine Aufruf- &amp; Spielmetriken geschützt.
-                      Alternativ kannst du auch <code>ADMIN_PASSCODE</code> in den Secrets hinterlegen.
-                    </>
-                  )}
-                </div>
-              ) : (
-                <p className="text-xs leading-relaxed text-[#474D54] dark:text-[#CBD5E1]">
-                  {isEn
-                    ? 'Sign in with your personal password to view page views, unique visitors, solve rates, and daily analytics.'
-                    : 'Melde dich mit deinem persönlichen Passwort an, um Seitenaufrufe, eindeutige Besucher, Lösungsquoten und tägliche Statistiken einzusehen.'}
-                </p>
-              )}
-
-              <div>
-                <label className="mb-1 block text-xs font-semibold text-[#16191D] dark:text-[#F1F5F9]">
-                  {isEn ? 'Password' : 'Passwort'}
-                </label>
-                <div className="relative">
-                  <input
-                    type={showPassword ? 'text' : 'password'}
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder={
-                      isFirstRunSetup
-                        ? isEn
-                          ? 'At least 6 characters'
-                          : 'Mindestens 6 Zeichen'
-                        : isEn
-                        ? 'Your password'
-                        : 'Dein Passwort'
-                    }
-                    autoFocus
-                    className="h-10 w-full rounded-xl border border-[#E6E2DA] dark:border-[#2C323E] bg-[#FAF9F6] dark:bg-[#111317] pl-3 pr-10 text-sm text-[#16191D] dark:text-[#F8FAFC] outline-hidden focus:border-[#F59E0B]"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowPassword((prev) => !prev)}
-                    aria-label={
-                      showPassword
-                        ? isEn
-                          ? 'Hide password'
-                          : 'Passwort verbergen'
-                        : isEn
-                        ? 'Show password'
-                        : 'Passwort anzeigen'
-                    }
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#6B7280] hover:text-[#16191D] dark:hover:text-white"
-                  >
-                    {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                  </button>
-                </div>
-              </div>
-
-              {isFirstRunSetup && (
-                <div>
-                  <label className="mb-1 block text-xs font-semibold text-[#16191D] dark:text-[#F1F5F9]">
-                    {isEn ? 'Confirm password' : 'Passwort bestätigen'}
-                  </label>
-                  <input
-                    type={showPassword ? 'text' : 'password'}
-                    value={confirmPassword}
-                    onChange={(e) => setConfirmPassword(e.target.value)}
-                    placeholder={isEn ? 'Repeat password' : 'Passwort wiederholen'}
-                    className="h-10 w-full rounded-xl border border-[#E6E2DA] dark:border-[#2C323E] bg-[#FAF9F6] dark:bg-[#111317] px-3 text-sm text-[#16191D] dark:text-[#F8FAFC] outline-hidden focus:border-[#F59E0B]"
-                  />
-                </div>
-              )}
-
-              {authError && (
+              {authError && serverAuthAvailable === false && (
                 <div className="rounded-xl border border-[#DC2626]/30 bg-[#FEF2F2] dark:bg-[#450A0A]/40 px-3 py-2 text-xs font-medium text-[#B91C1C] dark:text-[#FCA5A5]">
                   {authError}
                 </div>
               )}
 
-              <button
-                type="submit"
-                disabled={authSubmitting}
-                className="flex h-10 w-full items-center justify-center gap-2 rounded-xl bg-[#F7A94B] px-4 text-sm font-semibold text-[#16191D] transition-colors hover:bg-[#F59E0B] disabled:opacity-60"
-              >
-                <ShieldCheck className="h-4 w-4" />
-                {authSubmitting
-                  ? isEn
-                    ? 'Verifying…'
-                    : 'Wird geprüft…'
-                  : isFirstRunSetup
-                  ? isEn
-                    ? 'Save password & open'
-                    : 'Passwort speichern & öffnen'
-                  : isEn
-                  ? 'Open dashboard'
-                  : 'Dashboard öffnen'}
-              </button>
-              </form>
+              {serverAuthAvailable !== false && (
+                <>
+                  <div className="flex items-center gap-2 text-[11px] text-[#94A3B8]">
+                    <span className="h-px flex-1 bg-[#EFECE4] dark:bg-[#262B35]" />
+                    <span>{isEn ? 'or password' : 'oder mit Passwort'}</span>
+                    <span className="h-px flex-1 bg-[#EFECE4] dark:bg-[#262B35]" />
+                  </div>
+
+                  <form onSubmit={handleAuthSubmit} className="space-y-3.5">
+                    {isFirstRunSetup ? (
+                      <div className="rounded-xl border border-[#F59E0B]/30 bg-[#FFFBEB] dark:bg-[#2A2215] p-3 text-xs leading-relaxed text-[#78350F] dark:text-[#FDE68A]">
+                        {isEn ? (
+                          <>
+                            <strong>First-time setup:</strong> Choose your personal owner password once
+                            (min. 6 characters) to protect your traffic and game metrics. Alternatively,
+                            you can configure <code>ADMIN_PASSCODE</code> in Secrets.
+                          </>
+                        ) : (
+                          <>
+                            <strong>Ersteinrichtung:</strong> Lege einmalig dein persönliches Passwort fest
+                            (mind. 6 Zeichen). Danach sind deine Aufruf- &amp; Spielmetriken geschützt.
+                            Alternativ kannst du auch <code>ADMIN_PASSCODE</code> in den Secrets hinterlegen.
+                          </>
+                        )}
+                      </div>
+                    ) : (
+                      <p className="text-xs leading-relaxed text-[#474D54] dark:text-[#CBD5E1]">
+                        {isEn
+                          ? 'Sign in with your personal password to view page views, unique visitors, solve rates, and daily analytics.'
+                          : 'Melde dich mit deinem persönlichen Passwort an, um Seitenaufrufe, eindeutige Besucher, Lösungsquoten und tägliche Statistiken einzusehen.'}
+                      </p>
+                    )}
+
+                    <div>
+                      <label className="mb-1 block text-xs font-semibold text-[#16191D] dark:text-[#F1F5F9]">
+                        {isEn ? 'Password' : 'Passwort'}
+                      </label>
+                      <div className="relative">
+                        <input
+                          type={showPassword ? 'text' : 'password'}
+                          value={password}
+                          onChange={(e) => setPassword(e.target.value)}
+                          placeholder={
+                            isFirstRunSetup
+                              ? isEn
+                                ? 'At least 6 characters'
+                                : 'Mindestens 6 Zeichen'
+                              : isEn
+                              ? 'Your password'
+                              : 'Dein Passwort'
+                          }
+                          autoFocus
+                          className="h-10 w-full rounded-xl border border-[#E6E2DA] dark:border-[#2C323E] bg-[#FAF9F6] dark:bg-[#111317] pl-3 pr-10 text-sm text-[#16191D] dark:text-[#F8FAFC] outline-hidden focus:border-[#F59E0B]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowPassword((prev) => !prev)}
+                          aria-label={
+                            showPassword
+                              ? isEn
+                                ? 'Hide password'
+                                : 'Passwort verbergen'
+                              : isEn
+                              ? 'Show password'
+                              : 'Passwort anzeigen'
+                          }
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#6B7280] hover:text-[#16191D] dark:hover:text-white"
+                        >
+                          {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                        </button>
+                      </div>
+                    </div>
+
+                    {isFirstRunSetup && (
+                      <div>
+                        <label className="mb-1 block text-xs font-semibold text-[#16191D] dark:text-[#F1F5F9]">
+                          {isEn ? 'Confirm password' : 'Passwort bestätigen'}
+                        </label>
+                        <input
+                          type={showPassword ? 'text' : 'password'}
+                          value={confirmPassword}
+                          onChange={(e) => setConfirmPassword(e.target.value)}
+                          placeholder={isEn ? 'Repeat password' : 'Passwort wiederholen'}
+                          className="h-10 w-full rounded-xl border border-[#E6E2DA] dark:border-[#2C323E] bg-[#FAF9F6] dark:bg-[#111317] px-3 text-sm text-[#16191D] dark:text-[#F8FAFC] outline-hidden focus:border-[#F59E0B]"
+                        />
+                      </div>
+                    )}
+
+                    {authError && (
+                      <div className="rounded-xl border border-[#DC2626]/30 bg-[#FEF2F2] dark:bg-[#450A0A]/40 px-3 py-2 text-xs font-medium text-[#B91C1C] dark:text-[#FCA5A5]">
+                        {authError}
+                      </div>
+                    )}
+
+                    <button
+                      type="submit"
+                      disabled={authSubmitting}
+                      className="flex h-10 w-full items-center justify-center gap-2 rounded-xl bg-[#F7A94B] px-4 text-sm font-semibold text-[#16191D] transition-colors hover:bg-[#F59E0B] disabled:opacity-60"
+                    >
+                      <ShieldCheck className="h-4 w-4" />
+                      {authSubmitting
+                        ? isEn
+                          ? 'Verifying…'
+                          : 'Wird geprüft…'
+                        : isFirstRunSetup
+                        ? isEn
+                          ? 'Save password & open'
+                          : 'Passwort speichern & öffnen'
+                        : isEn
+                        ? 'Open dashboard'
+                        : 'Dashboard öffnen'}
+                    </button>
+                  </form>
+                </>
+              )}
             </div>
           )}
         </div>
@@ -481,6 +548,7 @@ export const OwnerMetricsDashboard: React.FC<OwnerMetricsDashboardProps> = ({
               </span>
             </div>
             <p className="text-[11px] text-[#6B7280] dark:text-[#9CA3AF]">
+              {googleUserEmail ? `${googleUserEmail} · ` : ''}
               {isEn ? 'Real views & gameplay activity · Updated:' : 'Echte Aufrufe & Spielaktivität · Stand:'}{' '}
               {metrics
                 ? new Intl.DateTimeFormat(isEn ? 'en-US' : 'de-DE', {
