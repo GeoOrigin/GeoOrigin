@@ -392,14 +392,6 @@ export const OwnerMetricsDashboard: React.FC<OwnerMetricsDashboardProps> = ({
             </div>
           ) : (
             <div className="mt-4 space-y-3.5">
-              {serverAuthAvailable === false && (
-                <div className="rounded-xl border border-[#E6E2DA] dark:border-[#2C323E] bg-[#FAF9F6] dark:bg-[#111317] p-3 text-xs leading-relaxed text-[#474D54] dark:text-[#CBD5E1]">
-                  {isEn
-                    ? 'On GitHub Pages there is no local password server — sign in directly with your authorized owner Google account (linus.klitzner@gmail.com).'
-                    : 'Auf GitHub Pages gibt es keinen eigenen Passwort-Server – melde dich hier direkt mit deinem freigeschalteten Inhaber-Google-Konto (linus.klitzner@gmail.com) an.'}
-                </div>
-              )}
-
               <button
                 type="button"
                 onClick={handleGoogleSignIn}

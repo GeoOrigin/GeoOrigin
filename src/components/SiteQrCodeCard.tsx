@@ -2,7 +2,7 @@ import React, { useEffect, useRef } from 'react';
 import QRCode from 'qrcode';
 import { Globe2 } from 'lucide-react';
 import { AppLanguage, getBrandName } from '../i18n/translations';
-import { PUBLIC_SITE_DISPLAY, PUBLIC_SITE_URL } from '../utils/siteUrl';
+import { PUBLIC_SITE_URL } from '../utils/siteUrl';
 
 interface SiteQrCodeCardProps {
   isDark?: boolean;
@@ -57,14 +57,6 @@ export const SiteQrCodeCard: React.FC<SiteQrCodeCardProps> = ({
             }
           />
         </div>
-        <a
-          href={PUBLIC_SITE_URL}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="mt-2 font-mono-tabular text-[10px] font-medium text-[#6B7280] dark:text-[#9CA3AF] hover:text-[#16191D] dark:hover:text-white transition-colors break-all"
-        >
-          {PUBLIC_SITE_DISPLAY}
-        </a>
       </div>
     );
   }
@@ -86,14 +78,6 @@ export const SiteQrCodeCard: React.FC<SiteQrCodeCardProps> = ({
           }
         />
       </div>
-      <a
-        href={PUBLIC_SITE_URL}
-        target="_blank"
-        rel="noopener noreferrer"
-        className="mt-2.5 font-mono-tabular text-[11px] font-medium text-[#6B7280] dark:text-[#9CA3AF] hover:text-[#16191D] dark:hover:text-white transition-colors break-all"
-      >
-        {PUBLIC_SITE_DISPLAY}
-      </a>
     </div>
   );
 };
