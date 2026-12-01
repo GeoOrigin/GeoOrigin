@@ -297,8 +297,8 @@ export const CountrySearchInput: React.FC<CountrySearchInputProps> = ({
                 ? 'Press Enter again to submit · Esc to clear'
                 : 'Nochmal Enter zum Bestätigen · Esc zum Leeren'
               : lang === 'en'
-              ? '↑/↓ navigate · Enter select · / focus search · 1–5 switch rounds'
-              : '↑/↓ wählen · Enter übernehmen · / Suchfokus · 1–5 Runden'}
+              ? '↑/↓ navigate · Enter select · / search · 1–5 rounds · S stats · ? help'
+              : '↑/↓ wählen · Enter · / Suche · 1–5 Runden · S Statistik · ? Hilfe'}
           </span>
         </div>
       )}

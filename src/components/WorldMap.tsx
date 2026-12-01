@@ -32,6 +32,13 @@ interface MapFeature {
   centroidSvg: [number, number] | null;
 }
 
+interface FocusMarker {
+  x: number;
+  y: number;
+  color: string;
+  key: string;
+}
+
 const MAP_WIDTH = 960;
 const MAP_HEIGHT = 480;
 const MIN_ZOOM = 1;
@@ -45,6 +52,14 @@ function clampPan(panX: number, panY: number, zoom: number): { x: number; y: num
     x: Math.max(-maxOffsetX, Math.min(maxOffsetX, panX)),
     y: Math.max(-maxOffsetY, Math.min(maxOffsetY, panY)),
   };
+}
+
+function easeInOutCubic(t: number): number {
+  return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+}
+
+function buildMapTransform(panX: number, panY: number, zoomVal: number): string {
+  return `translate(${MAP_WIDTH / 2 + panX}, ${MAP_HEIGHT / 2 + panY}) scale(${zoomVal}) translate(${-MAP_WIDTH / 2}, ${-MAP_HEIGHT / 2})`;
 }
 
 export const WorldMap: React.FC<WorldMapProps> = ({
@@ -61,8 +76,16 @@ export const WorldMap: React.FC<WorldMapProps> = ({
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [isExpanded, setIsExpanded] = useState<boolean>(false);
   const [isDraggingVisual, setIsDraggingVisual] = useState<boolean>(false);
+  const [focusMarker, setFocusMarker] = useState<FocusMarker | null>(null);
 
   const svgRef = useRef<SVGSVGElement>(null);
+  const gRef = useRef<SVGGElement>(null);
+  const focusMarkerRef = useRef<SVGGElement>(null);
+  const zoomBadgeRef = useRef<HTMLSpanElement>(null);
+  const zoomRef = useRef<number>(1);
+  const panRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const focusPointRef = useRef<{ x: number; y: number } | null>(null);
+  const animFrameRef = useRef<number | null>(null);
   const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const dragStartRef = useRef<{
     startX: number;
@@ -81,27 +104,139 @@ export const WorldMap: React.FC<WorldMapProps> = ({
   } | null>(null);
   const suppressClickUntilRef = useRef<number>(0);
 
-  // Reset zoom/pan cleanly when moving to a different invention round
-  useEffect(() => {
-    setZoom(1);
-    setPan({ x: 0, y: 0 });
-    setHoveredCountryId(null);
-  }, [targetCountryId]);
+  const applyCameraImmediate = useCallback((nextZoom: number, nextPan: { x: number; y: number }) => {
+    const clampedZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, nextZoom));
+    const clampedPan = clampPan(nextPan.x, nextPan.y, clampedZoom);
+    zoomRef.current = clampedZoom;
+    panRef.current = clampedPan;
+    if (gRef.current) {
+      gRef.current.setAttribute('transform', buildMapTransform(clampedPan.x, clampedPan.y, clampedZoom));
+    }
+    if (zoomBadgeRef.current) {
+      zoomBadgeRef.current.textContent = `${clampedZoom.toFixed(1)}×`;
+    }
+    setZoom(clampedZoom);
+    setPan(clampedPan);
+  }, []);
 
-  const { features, graticulePath } = useMemo(() => {
+  const cancelCameraAnimation = useCallback((syncState = true) => {
+    if (animFrameRef.current !== null) {
+      cancelAnimationFrame(animFrameRef.current);
+      animFrameRef.current = null;
+      if (syncState) {
+        setZoom(zoomRef.current);
+        setPan(panRef.current);
+      }
+    }
+  }, []);
+
+  const animateCameraTo = useCallback(
+    (targetZoomRaw: number, targetPanRaw: { x: number; y: number }, durationMs = 560) => {
+      if (animFrameRef.current !== null) {
+        cancelAnimationFrame(animFrameRef.current);
+        animFrameRef.current = null;
+      }
+
+      const targetZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, +targetZoomRaw.toFixed(2)));
+      const targetPan = clampPan(targetPanRaw.x, targetPanRaw.y, targetZoom);
+
+      const prefersReducedMotion =
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+      if (prefersReducedMotion || durationMs <= 0) {
+        applyCameraImmediate(targetZoom, targetPan);
+        return;
+      }
+
+      const startZoom = zoomRef.current;
+      const startPan = { ...panRef.current };
+      const deltaZoom = Math.abs(targetZoom - startZoom);
+      const deltaPan = Math.hypot(targetPan.x - startPan.x, targetPan.y - startPan.y);
+      if (deltaZoom < 0.01 && deltaPan < 0.5) {
+        applyCameraImmediate(targetZoom, targetPan);
+        return;
+      }
+
+      // Show zoom badge smoothly if transitioning from 1.0×
+      if (targetZoom > 1 && startZoom <= 1) {
+        setZoom(Math.max(1.01, startZoom));
+      }
+
+      const startTime = performance.now();
+
+      const step = (now: number) => {
+        const elapsed = now - startTime;
+        const progress = Math.min(1, elapsed / durationMs);
+        const eased = easeInOutCubic(progress);
+
+        const currentZoom = startZoom + (targetZoom - startZoom) * eased;
+        const currentPan = clampPan(
+          startPan.x + (targetPan.x - startPan.x) * eased,
+          startPan.y + (targetPan.y - startPan.y) * eased,
+          currentZoom
+        );
+
+        zoomRef.current = currentZoom;
+        panRef.current = currentPan;
+
+        if (gRef.current) {
+          gRef.current.setAttribute(
+            'transform',
+            buildMapTransform(currentPan.x, currentPan.y, currentZoom)
+          );
+        }
+        if (focusMarkerRef.current && focusPointRef.current) {
+          focusMarkerRef.current.setAttribute(
+            'transform',
+            `translate(${focusPointRef.current.x}, ${focusPointRef.current.y}) scale(${1 / Math.max(1, currentZoom)})`
+          );
+        }
+        if (zoomBadgeRef.current) {
+          zoomBadgeRef.current.textContent = `${currentZoom.toFixed(1)}×`;
+        }
+
+        if (progress < 1) {
+          animFrameRef.current = requestAnimationFrame(step);
+        } else {
+          animFrameRef.current = null;
+          setZoom(targetZoom);
+          setPan(targetPan);
+        }
+      };
+
+      animFrameRef.current = requestAnimationFrame(step);
+    },
+    [applyCameraImmediate]
+  );
+
+  // Clean up any running animation frame on unmount
+  useEffect(() => {
+    return () => {
+      if (animFrameRef.current !== null) {
+        cancelAnimationFrame(animFrameRef.current);
+      }
+    };
+  }, []);
+
+  const { features, graticulePath, projection, countrySpanById, centroidById } = useMemo(() => {
     const topology = worldAtlas as unknown as Parameters<typeof topojson.feature>[0];
     const countriesObj = (worldAtlas as unknown as { objects: { countries: Parameters<typeof topojson.feature>[1] } })
       .objects.countries;
     const geoCollection = topojson.feature(topology, countriesObj) as unknown as GeoJSON.FeatureCollection;
 
-    const projection = geoNaturalEarth1().fitExtent(
+    const proj = geoNaturalEarth1().fitExtent(
       [
         [14, 14],
         [MAP_WIDTH - 14, MAP_HEIGHT - 14],
       ],
       geoCollection
     );
-    const pathGen = geoPath(projection);
+    const pathGen = geoPath(proj);
+
+    const spanMap = new Map<string, number>();
+    const centMap = new Map<string, [number, number]>();
 
     const mapped: MapFeature[] = geoCollection.features.map((feat, idx) => {
       const id = String(feat.id ?? '');
@@ -111,6 +246,30 @@ export const WorldMap: React.FC<WorldMapProps> = ({
         Array.isArray(centroid) && !Number.isNaN(centroid[0]) && !Number.isNaN(centroid[1])
           ? ([centroid[0], centroid[1]] as [number, number])
           : null;
+
+      if (id) {
+        if (validCentroid && !centMap.has(id)) {
+          centMap.set(id, validCentroid);
+        }
+        const bounds = pathGen.bounds(feat);
+        if (
+          bounds &&
+          Number.isFinite(bounds[0][0]) &&
+          Number.isFinite(bounds[1][0]) &&
+          Number.isFinite(bounds[0][1]) &&
+          Number.isFinite(bounds[1][1])
+        ) {
+          const bw = Math.abs(bounds[1][0] - bounds[0][0]);
+          const bh = Math.abs(bounds[1][1] - bounds[0][1]);
+          // Guard against antimeridian-crossing countries (e.g. Russia/Fiji) inflating horizontal span
+          const effectiveSpan = bw > MAP_WIDTH * 0.55 ? bh * 1.6 : Math.max(bw, bh);
+          const prev = spanMap.get(id) ?? 0;
+          if (effectiveSpan > prev) {
+            spanMap.set(id, effectiveSpan);
+          }
+        }
+      }
+
       const props = (feat.properties || {}) as { name?: string };
       return {
         id,
@@ -137,8 +296,121 @@ export const WorldMap: React.FC<WorldMapProps> = ({
       if (p) graticuleLines.push(p);
     }
 
-    return { features: mapped, graticulePath: graticuleLines.join(' ') };
+    return {
+      features: mapped,
+      graticulePath: graticuleLines.join(' '),
+      projection: proj,
+      countrySpanById: spanMap,
+      centroidById: centMap,
+    };
   }, []);
+
+  const getRegionFocusForCountry = useCallback(
+    (countryId: string): { zoom: number; pan: { x: number; y: number }; point: [number, number] } | null => {
+      const country = COUNTRY_BY_ID.get(countryId);
+      let point: [number, number] | null = null;
+      if (country) {
+        const projected = projection([country.lon, country.lat]);
+        if (projected && Number.isFinite(projected[0]) && Number.isFinite(projected[1])) {
+          point = [projected[0], projected[1]];
+        }
+      }
+      if (!point) {
+        point = centroidById.get(countryId) ?? null;
+      }
+      if (!point) return null;
+
+      const span = countrySpanById.get(countryId);
+      let targetZoom = 3.2;
+      if (span !== undefined) {
+        if (span < 16) targetZoom = 3.3;
+        else if (span < 35) targetZoom = 2.85;
+        else if (span < 70) targetZoom = 2.45;
+        else if (span < 130) targetZoom = 2.15;
+        else targetZoom = 1.85;
+      }
+
+      const rawPanX = -targetZoom * (point[0] - MAP_WIDTH / 2);
+      const rawPanY = -targetZoom * (point[1] - MAP_HEIGHT / 2);
+      return {
+        zoom: targetZoom,
+        pan: clampPan(rawPanX, rawPanY, targetZoom),
+        point,
+      };
+    },
+    [projection, centroidById, countrySpanById]
+  );
+
+  // Smoothly focus camera when a guess is confirmed or round resolves; reset cleanly on round switch
+  const roundTrackerRef = useRef<{
+    targetCountryId: string;
+    guessesLength: number;
+    roundFinished: boolean;
+  }>({
+    targetCountryId,
+    guessesLength: guesses.length,
+    roundFinished,
+  });
+
+  useEffect(() => {
+    const prev = roundTrackerRef.current;
+
+    if (prev.targetCountryId !== targetCountryId) {
+      cancelCameraAnimation(false);
+      applyCameraImmediate(1, { x: 0, y: 0 });
+      setHoveredCountryId(null);
+      focusPointRef.current = null;
+      setFocusMarker(null);
+      roundTrackerRef.current = {
+        targetCountryId,
+        guessesLength: guesses.length,
+        roundFinished,
+      };
+      return;
+    }
+
+    if (guesses.length > prev.guessesLength) {
+      const latestGuess = guesses[guesses.length - 1];
+      const focus = getRegionFocusForCountry(latestGuess.country.id);
+      if (focus) {
+        focusPointRef.current = { x: focus.point[0], y: focus.point[1] };
+        setFocusMarker({
+          x: focus.point[0],
+          y: focus.point[1],
+          color: getDistanceHeatColor(latestGuess.distanceKm, latestGuess.isCorrect),
+          key: `${latestGuess.country.id}-${guesses.length}`,
+        });
+        animateCameraTo(focus.zoom, focus.pan, 580);
+      }
+    } else if (!prev.roundFinished && roundFinished) {
+      // User gave up / revealed target origin country
+      const focus = getRegionFocusForCountry(targetCountryId);
+      if (focus) {
+        focusPointRef.current = { x: focus.point[0], y: focus.point[1] };
+        setFocusMarker({
+          x: focus.point[0],
+          y: focus.point[1],
+          color: '#16A34A',
+          key: `reveal-${targetCountryId}`,
+        });
+        animateCameraTo(focus.zoom, focus.pan, 620);
+      }
+    }
+
+    roundTrackerRef.current = {
+      targetCountryId,
+      guessesLength: guesses.length,
+      roundFinished,
+    };
+  }, [
+    targetCountryId,
+    guesses,
+    roundFinished,
+    cancelCameraAnimation,
+    applyCameraImmediate,
+    getRegionFocusForCountry,
+    animateCameraTo,
+  ]);
 
   const guessMap = useMemo(() => {
     const map = new Map<string, GuessRecord>();
@@ -166,15 +438,23 @@ export const WorldMap: React.FC<WorldMapProps> = ({
   }, []);
 
   const zoomAtClientPoint = useCallback(
-    (nextZoomRaw: number, clientX?: number, clientY?: number) => {
+    (nextZoomRaw: number, clientX?: number, clientY?: number, animated = false) => {
       const nextZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, +nextZoomRaw.toFixed(2)));
       if (nextZoom <= 1) {
-        setZoom(1);
-        setPan({ x: 0, y: 0 });
+        if (animated) {
+          animateCameraTo(1, { x: 0, y: 0 }, 280);
+        } else {
+          cancelCameraAnimation(false);
+          applyCameraImmediate(1, { x: 0, y: 0 });
+        }
         return;
       }
 
+      const currentZoom = zoomRef.current;
+      const currentPan = panRef.current;
       const rect = svgRef.current?.getBoundingClientRect();
+      let targetPan: { x: number; y: number };
+
       if (rect && typeof clientX === 'number' && typeof clientY === 'number') {
         const scale = Math.min(rect.width / MAP_WIDTH, rect.height / MAP_HEIGHT);
         const renderedW = MAP_WIDTH * scale;
@@ -183,55 +463,53 @@ export const WorldMap: React.FC<WorldMapProps> = ({
         const offsetY = (rect.height - renderedH) / 2;
         const svgPointX = (clientX - rect.left - offsetX) / scale - MAP_WIDTH / 2;
         const svgPointY = (clientY - rect.top - offsetY) / scale - MAP_HEIGHT / 2;
-
-        setZoom((prevZoom) => {
-          const factor = nextZoom / prevZoom;
-          setPan((prevPan) =>
-            clampPan(
-              svgPointX - (svgPointX - prevPan.x) * factor,
-              svgPointY - (svgPointY - prevPan.y) * factor,
-              nextZoom
-            )
-          );
-          return nextZoom;
-        });
+        const factor = nextZoom / currentZoom;
+        targetPan = clampPan(
+          svgPointX - (svgPointX - currentPan.x) * factor,
+          svgPointY - (svgPointY - currentPan.y) * factor,
+          nextZoom
+        );
       } else {
-        setZoom((prevZoom) => {
-          const factor = nextZoom / prevZoom;
-          setPan((prevPan) => clampPan(prevPan.x * factor, prevPan.y * factor, nextZoom));
-          return nextZoom;
-        });
+        const factor = nextZoom / currentZoom;
+        targetPan = clampPan(currentPan.x * factor, currentPan.y * factor, nextZoom);
+      }
+
+      if (animated) {
+        animateCameraTo(nextZoom, targetPan, 260);
+      } else {
+        cancelCameraAnimation(false);
+        applyCameraImmediate(nextZoom, targetPan);
       }
     },
-    []
+    [animateCameraTo, applyCameraImmediate, cancelCameraAnimation]
   );
 
   const handleZoomStep = (delta: number) => {
-    zoomAtClientPoint(zoom + delta);
+    zoomAtClientPoint(zoomRef.current + delta, undefined, undefined, true);
   };
 
   const resetView = () => {
-    setZoom(1);
-    setPan({ x: 0, y: 0 });
+    animateCameraTo(1, { x: 0, y: 0 }, 360);
   };
 
   const handleDoubleClick = (e: React.MouseEvent<SVGSVGElement>) => {
     suppressClickUntilRef.current = Date.now() + 260;
-    if (zoom < 2.2) {
-      zoomAtClientPoint(2.8, e.clientX, e.clientY);
+    if (zoomRef.current < 2.2) {
+      zoomAtClientPoint(2.8, e.clientX, e.clientY, true);
     } else {
       resetView();
     }
   };
 
   const handleWheel = (e: React.WheelEvent<SVGSVGElement>) => {
-    if (zoom <= 1 && !e.ctrlKey && !e.metaKey) return;
+    if (zoomRef.current <= 1 && !e.ctrlKey && !e.metaKey) return;
     e.preventDefault();
     const factor = e.deltaY < 0 ? 1.2 : 0.84;
-    zoomAtClientPoint(zoom * factor, e.clientX, e.clientY);
+    zoomAtClientPoint(zoomRef.current * factor, e.clientX, e.clientY, false);
   };
 
   const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
+    cancelCameraAnimation(true);
     pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
     if (pointersRef.current.size === 2) {
@@ -242,21 +520,21 @@ export const WorldMap: React.FC<WorldMapProps> = ({
         dist: Math.max(10, dist),
         midClientX: (pts[0].x + pts[1].x) / 2,
         midClientY: (pts[0].y + pts[1].y) / 2,
-        origZoom: zoom,
-        origPanX: pan.x,
-        origPanY: pan.y,
+        origZoom: zoomRef.current,
+        origPanX: panRef.current.x,
+        origPanY: panRef.current.y,
       };
       dragStartRef.current = null;
       suppressClickUntilRef.current = Date.now() + 350;
       return;
     }
 
-    if (zoom > 1) {
+    if (zoomRef.current > 1) {
       dragStartRef.current = {
         startX: e.clientX,
         startY: e.clientY,
-        origPanX: pan.x,
-        origPanY: pan.y,
+        origPanX: panRef.current.x,
+        origPanY: panRef.current.y,
         moved: false,
       };
     }
@@ -280,14 +558,10 @@ export const WorldMap: React.FC<WorldMapProps> = ({
         midY - pinchStartRef.current.midClientY
       );
       const zoomRatio = nextZoom / pinchStartRef.current.origZoom;
-      setZoom(nextZoom);
-      setPan(
-        clampPan(
-          pinchStartRef.current.origPanX * zoomRatio + delta.dx,
-          pinchStartRef.current.origPanY * zoomRatio + delta.dy,
-          nextZoom
-        )
-      );
+      applyCameraImmediate(nextZoom, {
+        x: pinchStartRef.current.origPanX * zoomRatio + delta.dx,
+        y: pinchStartRef.current.origPanY * zoomRatio + delta.dy,
+      });
       suppressClickUntilRef.current = Date.now() + 350;
       return;
     }
@@ -303,9 +577,10 @@ export const WorldMap: React.FC<WorldMapProps> = ({
       }
       if (dragStartRef.current.moved) {
         const { dx, dy } = clientDeltaToSvgDelta(dxClient, dyClient);
-        setPan(
-          clampPan(dragStartRef.current.origPanX + dx, dragStartRef.current.origPanY + dy, zoom)
-        );
+        applyCameraImmediate(zoomRef.current, {
+          x: dragStartRef.current.origPanX + dx,
+          y: dragStartRef.current.origPanY + dy,
+        });
       }
     }
   };
@@ -356,7 +631,10 @@ export const WorldMap: React.FC<WorldMapProps> = ({
 
         <div className="flex items-center gap-1.5 shrink-0">
           {zoom > 1 && (
-            <span className="font-mono-tabular rounded-md bg-[#FAF8F5] dark:bg-[#1F252E] border border-[#E6E2DA] dark:border-[#2E3642] px-1.5 py-0.5 text-[10.5px] font-semibold text-[#6B7280] dark:text-[#CBD5E1]">
+            <span
+              ref={zoomBadgeRef}
+              className="font-mono-tabular rounded-md bg-[#FAF8F5] dark:bg-[#1F252E] border border-[#E6E2DA] dark:border-[#2E3642] px-1.5 py-0.5 text-[10.5px] font-semibold text-[#6B7280] dark:text-[#CBD5E1]"
+            >
               {zoom.toFixed(1)}×
             </span>
           )}
@@ -447,14 +725,16 @@ export const WorldMap: React.FC<WorldMapProps> = ({
           }}
         >
           <g
-            transform={`translate(${MAP_WIDTH / 2 + pan.x}, ${MAP_HEIGHT / 2 + pan.y}) scale(${zoom}) translate(${-MAP_WIDTH / 2}, ${-MAP_HEIGHT / 2})`}
+            ref={gRef}
+            transform={buildMapTransform(panRef.current.x, panRef.current.y, zoomRef.current)}
           >
             {/* Ocean / Graticule */}
             <path
               d={graticulePath}
               fill="none"
               stroke={isDark ? '#1B2836' : '#DCE5EE'}
-              strokeWidth={0.6 / zoom}
+              strokeWidth={0.6}
+              vectorEffect="non-scaling-stroke"
             />
 
             {/* Country Polygons */}
@@ -467,7 +747,8 @@ export const WorldMap: React.FC<WorldMapProps> = ({
                     d={feat.pathD}
                     fill={isDark ? '#202731' : '#E5E9EC'}
                     stroke={isDark ? '#121820' : '#FFFFFF'}
-                    strokeWidth={0.4 / zoom}
+                    strokeWidth={0.45}
+                    vectorEffect="non-scaling-stroke"
                   />
                 );
               }
@@ -515,7 +796,8 @@ export const WorldMap: React.FC<WorldMapProps> = ({
                   d={feat.pathD}
                   fill={fill}
                   stroke={strokeColor}
-                  strokeWidth={(isTargetRevealed || isStaged ? 1.4 : 0.55) / zoom}
+                  strokeWidth={isTargetRevealed || isStaged ? 1.7 : 0.65}
+                  vectorEffect="non-scaling-stroke"
                   className="transition-colors duration-150"
                   onMouseEnter={() => setHoveredCountryId(feat.id || null)}
                   onClick={() => {
@@ -527,6 +809,36 @@ export const WorldMap: React.FC<WorldMapProps> = ({
                 />
               );
             })}
+
+            {/* Subtle focus ring highlighting the newly confirmed / revealed country */}
+            {focusMarker && (
+              <g
+                ref={focusMarkerRef}
+                key={focusMarker.key}
+                transform={`translate(${focusMarker.x}, ${focusMarker.y}) scale(${1 / Math.max(1, zoomRef.current)})`}
+                pointerEvents="none"
+              >
+                <circle
+                  cx={0}
+                  cy={0}
+                  r={11}
+                  fill="none"
+                  stroke={focusMarker.color}
+                  strokeWidth={2.2}
+                  opacity={0.85}
+                  className="animate-ping"
+                  style={{ animationIterationCount: 2, animationDuration: '900ms' }}
+                />
+                <circle
+                  cx={0}
+                  cy={0}
+                  r={4.2}
+                  fill={focusMarker.color}
+                  stroke="#FFFFFF"
+                  strokeWidth={1.6}
+                />
+              </g>
+            )}
           </g>
         </svg>
       </div>

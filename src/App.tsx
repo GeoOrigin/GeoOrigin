@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeftRight,
   ArrowRight,
@@ -10,6 +10,7 @@ import {
   Flame,
   Globe2,
   HelpCircle,
+  Keyboard,
   Languages,
   Lightbulb,
   Lock,
@@ -51,19 +52,14 @@ import {
   getBrandName,
 } from './i18n/translations';
 import { InventionArtwork } from './components/InventionArtwork';
-import { GuessRecord, WorldMap } from './components/WorldMap';
+import type { GuessRecord } from './components/WorldMap';
 import { CountrySearchInput } from './components/CountrySearchInput';
-import { NormalDistributionChart, ScoreBin } from './components/NormalDistributionChart';
+import type { ScoreBin } from './components/NormalDistributionChart';
 import { StreakWidget } from './components/StreakWidget';
-import { ShareResultModal } from './components/ShareResultModal';
-import { SiteQrCodeCard } from './components/SiteQrCodeCard';
 import { ConfettiOverlay } from './components/ConfettiOverlay';
-import { NextPuzzleHub } from './components/NextPuzzleHub';
-import { OwnerMetricsDashboard } from './components/OwnerMetricsDashboard';
 import { DuelComparisonCard } from './components/DuelComparisonCard';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
-import { PrivacyInfoModal } from './components/PrivacyInfoModal';
 import {
   clearActiveDuel,
   decodeDuelToken,
@@ -72,17 +68,49 @@ import {
   saveActiveDuel,
 } from './utils/duel';
 import {
-  getBerlinTodayDate,
-  submitDayStatsFirestore,
-  trackEventFirestore,
-} from './lib/firestoreStats';
-import {
   fetchApiJson,
   getNormalizedBasePath,
   hasExternalApiBase,
   isBackendApiConfigured,
   isStaticGitHubHost,
 } from './utils/api';
+
+const WorldMap = lazy(() =>
+  import('./components/WorldMap').then((m) => ({ default: m.WorldMap }))
+);
+const NormalDistributionChart = lazy(() =>
+  import('./components/NormalDistributionChart').then((m) => ({
+    default: m.NormalDistributionChart,
+  }))
+);
+const ShareResultModal = lazy(() =>
+  import('./components/ShareResultModal').then((m) => ({ default: m.ShareResultModal }))
+);
+const SiteQrCodeCard = lazy(() =>
+  import('./components/SiteQrCodeCard').then((m) => ({ default: m.SiteQrCodeCard }))
+);
+const NextPuzzleHub = lazy(() =>
+  import('./components/NextPuzzleHub').then((m) => ({ default: m.NextPuzzleHub }))
+);
+const OwnerMetricsDashboard = lazy(() =>
+  import('./components/OwnerMetricsDashboard').then((m) => ({
+    default: m.OwnerMetricsDashboard,
+  }))
+);
+const PrivacyInfoModal = lazy(() =>
+  import('./components/PrivacyInfoModal').then((m) => ({ default: m.PrivacyInfoModal }))
+);
+const PlayerStatsModal = lazy(() =>
+  import('./components/PlayerStatsModal').then((m) => ({ default: m.PlayerStatsModal }))
+);
+
+let firestoreStatsModulePromise: Promise<typeof import('./lib/firestoreStats')> | null = null;
+function loadFirestoreStatsModule() {
+  if (!firestoreStatsModulePromise) {
+    firestoreStatsModulePromise = import('./lib/firestoreStats');
+  }
+  return firestoreStatsModulePromise;
+}
 
 const MAX_ATTEMPTS = 7;
 const STORAGE_DAY_PREFIX = 'erfunden_wo_day_v1_';
@@ -305,6 +333,7 @@ export default function App() {
   const [showRulesModal, setShowRulesModal] = useState(false);
   const [showShareModal, setShowShareModal] = useState(false);
   const [showPrivacyModal, setShowPrivacyModal] = useState(false);
+  const [showStatsModal, setShowStatsModal] = useState(false);
   const [confettiBurstId, setConfettiBurstId] = useState(0);
   const [dayStats, setDayStats] = useState<DayStatsResponse | null>(null);
   const [statsLoading, setStatsLoading] = useState(false);
@@ -348,7 +377,7 @@ export default function App() {
 
   // Lock background page scrolling whenever a modal overlay is open & support Escape close
   useEffect(() => {
-    if (!showRulesModal && !showShareModal && !showPrivacyModal) return;
+    if (!showRulesModal && !showShareModal && !showPrivacyModal && !showStatsModal) return;
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     const onKeyDown = (e: KeyboardEvent) => {
@@ -356,6 +385,7 @@ export default function App() {
         setShowRulesModal(false);
         setShowShareModal(false);
         setShowPrivacyModal(false);
+        setShowStatsModal(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -363,7 +393,7 @@ export default function App() {
       document.body.style.overflow = prevOverflow;
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [showRulesModal, showShareModal, showPrivacyModal]);
+  }, [showRulesModal, showShareModal, showPrivacyModal, showStatsModal]);
 
   // Listen to #metrics / #admin hash navigation
   useEffect(() => {
@@ -506,16 +536,20 @@ export default function App() {
     (event: TrackEventName, inventionId?: string) => {
       try {
         const device = typeof window !== 'undefined' && window.innerWidth < 768 ? 'mobile' : 'desktop';
-        trackEventFirestore({
-          event,
-          date: activeDate,
-          visitorId: playerId,
-          inventionId,
-          device,
-          theme,
-        }).catch((err) => {
-          console.warn(`[GeoOrigin] Firestore analytics track(${event}) warning:`, err);
-        });
+        loadFirestoreStatsModule()
+          .then(({ trackEventFirestore }) =>
+            trackEventFirestore({
+              event,
+              date: activeDate,
+              visitorId: playerId,
+              inventionId,
+              device,
+              theme,
+            })
+          )
+          .catch((err) => {
+            console.warn(`[GeoOrigin] Firestore analytics track(${event}) warning:`, err);
+          });
 
         if (isBackendApiConfigured()) {
           fetchApiJson<{ ok?: boolean }>(
@@ -658,13 +692,16 @@ export default function App() {
       `[GeoOrigin] Submitting day result: date=${activeDate}, score=${totalScore}, attempts=${totalAttemptsUsed}, solved=${solvedCount}/5, backendConfigured=${isBackendApiConfigured()}`
     );
 
-    submitDayStatsFirestore({
-      date: activeDate,
-      playerId,
-      totalScore,
-      totalAttempts: totalAttemptsUsed,
-      solvedCount,
-    })
+    loadFirestoreStatsModule()
+      .then(({ submitDayStatsFirestore }) =>
+        submitDayStatsFirestore({
+          date: activeDate,
+          playerId,
+          totalScore,
+          totalAttempts: totalAttemptsUsed,
+          solvedCount,
+        })
+      )
       .then((stats) => {
         if (!cancelled && stats) {
           console.info(
@@ -851,9 +888,17 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, [inventions, safeActiveRoundIndex, dayState.rounds, highestUnlockedIndex, handleGoToRound]);
 
-  // Global keyboard shortcuts during active gameplay (1-5 rounds, Left/Right rounds, Enter next step)
+  // Global desktop keyboard shortcuts (1-5 rounds, Left/Right rounds, H hint, O/0 overview, S stats, ? rules, Enter next step)
   useEffect(() => {
-    if (showRulesModal || showShareModal || showMetricsDashboard || showPrivacyModal || viewMode !== 'play') return;
+    if (
+      showRulesModal ||
+      showShareModal ||
+      showStatsModal ||
+      showMetricsDashboard ||
+      showPrivacyModal
+    ) {
+      return;
+    }
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
@@ -863,6 +908,25 @@ export default function App() {
         tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable;
       if (isTextField) return;
 
+      if (e.key === '?' || (e.key === '/' && e.shiftKey)) {
+        e.preventDefault();
+        setShowRulesModal(true);
+        return;
+      }
+
+      if (e.key === 's' || e.key === 'S') {
+        e.preventDefault();
+        setShowStatsModal(true);
+        return;
+      }
+
+      if ((e.key === 'o' || e.key === 'O' || e.key === '0') && allRoundsFinished) {
+        e.preventDefault();
+        setViewMode('overview');
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        return;
+      }
+
       if (e.key >= '1' && e.key <= '5') {
         const idx = Number(e.key) - 1;
         if (idx <= highestUnlockedIndex) {
@@ -871,6 +935,8 @@ export default function App() {
         }
         return;
       }
+
+      if (viewMode !== 'play') return;
 
       if (e.key === 'ArrowLeft') {
         if (safeActiveRoundIndex > 0) {
@@ -888,6 +954,12 @@ export default function App() {
         return;
       }
 
+      if ((e.key === 'h' || e.key === 'H') && canRevealHint) {
+        e.preventDefault();
+        handleRevealHint();
+        return;
+      }
+
       if (e.key === 'Enter' && roundFinished && tag !== 'BUTTON' && tag !== 'A') {
         e.preventDefault();
         handleNextStep();
@@ -899,11 +971,14 @@ export default function App() {
   }, [
     showRulesModal,
     showShareModal,
+    showStatsModal,
     showMetricsDashboard,
     showPrivacyModal,
     viewMode,
+    allRoundsFinished,
     highestUnlockedIndex,
     safeActiveRoundIndex,
+    canRevealHint,
     roundFinished,
     handleGoToRound,
     handleNextStep,
@@ -1015,12 +1090,19 @@ export default function App() {
           </a>
 
           <div className="flex items-center gap-1 sm:gap-2 shrink-0">
-            <div
-              className="flex h-8 items-center gap-1 rounded-lg border border-[#E6E2DA] dark:border-[#2C323E] bg-[#FAF9F6] dark:bg-[#111317] px-2 sm:px-2.5 font-mono-tabular text-xs font-bold text-[#16191D] dark:text-[#F8FAFC] whitespace-nowrap shrink-0"
+            <button
+              type="button"
+              onClick={() => setShowStatsModal(true)}
+              className="flex h-8 items-center gap-1 rounded-lg border border-[#E6E2DA] dark:border-[#2C323E] bg-[#FAF9F6] dark:bg-[#111317] px-2 sm:px-2.5 font-mono-tabular text-xs font-bold text-[#16191D] dark:text-[#F8FAFC] transition-colors hover:bg-[#F7F5F0] dark:hover:bg-[#232832] whitespace-nowrap shrink-0"
+              aria-label={
+                isEn
+                  ? `Current streak: ${streakDays} ${streakDays === 1 ? 'day' : 'days'} — open personal statistics`
+                  : `Aktuelle Serie: ${streakDays} ${streakDays === 1 ? 'Tag' : 'Tage'} — persönliche Statistik öffnen`
+              }
               title={
                 isEn
-                  ? `Current streak: ${streakDays} ${streakDays === 1 ? 'day' : 'days'}`
-                  : `Aktuelle Serie: ${streakDays} ${streakDays === 1 ? 'Tag' : 'Tage'}`
+                  ? `Current streak: ${streakDays} ${streakDays === 1 ? 'day' : 'days'} (S)`
+                  : `Aktuelle Serie: ${streakDays} ${streakDays === 1 ? 'Tag' : 'Tage'} (S)`
               }
             >
               <Flame
@@ -1029,7 +1111,7 @@ export default function App() {
                 }`}
               />
               <span>{streakDays}</span>
-            </div>
+            </button>
 
             <button
               type="button"
@@ -1073,8 +1155,19 @@ export default function App() {
 
             <button
               type="button"
+              onClick={() => setShowStatsModal(true)}
+              aria-label={isEn ? 'Open personal statistics (S)' : 'Persönliche Statistik öffnen (S)'}
+              title={isEn ? 'Personal Statistics (S)' : 'Persönliche Statistik (S)'}
+              className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#E6E2DA] dark:border-[#2C323E] bg-white dark:bg-[#191D24] text-[#474D54] dark:text-[#CBD5E1] transition-colors hover:bg-[#F7F5F0] dark:hover:bg-[#232832] hover:text-[#16191D] dark:hover:text-white shrink-0"
+            >
+              <BarChart3 className="h-4 w-4" />
+            </button>
+
+            <button
+              type="button"
               onClick={() => setShowRulesModal(true)}
-              aria-label={isEn ? 'Open game rules' : 'Spielregeln öffnen'}
+              aria-label={isEn ? 'Open game rules (?)' : 'Spielregeln öffnen (?)'}
+              title={isEn ? 'How to Play (?)' : 'Spielregeln (?)'}
               className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#E6E2DA] dark:border-[#2C323E] bg-white dark:bg-[#191D24] text-[#474D54] dark:text-[#CBD5E1] transition-colors hover:bg-[#F7F5F0] dark:hover:bg-[#232832] hover:text-[#16191D] dark:hover:text-white shrink-0"
             >
               <HelpCircle className="h-4 w-4" />
@@ -1091,12 +1184,20 @@ export default function App() {
         }`}
       >
         {showMetricsDashboard ? (
-          <OwnerMetricsDashboard
-            adminToken={adminToken}
-            lang={lang}
-            onSetAdminToken={setAdminToken}
-            onClose={closeMetricsDashboard}
-          />
+          <Suspense
+            fallback={
+              <div className="flex min-h-[260px] items-center justify-center rounded-2xl border border-[#E6E2DA] dark:border-[#262B35] bg-white dark:bg-[#191D24] text-xs text-[#6B7280] dark:text-[#9CA3AF]">
+                {isEn ? 'Loading metrics dashboard…' : 'Metrik-Dashboard wird geladen…'}
+              </div>
+            }
+          >
+            <OwnerMetricsDashboard
+              adminToken={adminToken}
+              lang={lang}
+              onSetAdminToken={setAdminToken}
+              onClose={closeMetricsDashboard}
+            />
+          </Suspense>
         ) : (
           <>
             {/* Centered Title + Date + Segmented Round Switcher */}
@@ -1199,44 +1300,54 @@ export default function App() {
             </section>
 
             {showHub ? (
-              <NextPuzzleHub
-                formattedDate={formattedActiveDate}
-                totalScore={totalScore}
-                maxPossibleDailyScore={maxPossibleDailyScore}
-                solvedCount={solvedCount}
-                streakDays={streakDays}
-                lang={lang}
-                onBackToOverview={() => {
-                  setViewMode('overview');
-                  window.scrollTo({ top: 0, behavior: 'smooth' });
-                }}
-                onViewSolutions={() => handleGoToRound(0)}
-                onRefreshToday={() => {
-                  const localBerlin = getBerlinTodayDate();
-                  console.info(`[GeoOrigin] Refreshing today date (local Berlin=${localBerlin})`);
-                  setTodayDate(localBerlin);
-                  setActiveDate(localBerlin);
-                  if (isBackendApiConfigured()) {
-                    fetchApiJson<{ today?: string }>('/api/today', { method: 'GET' }, 'GeoOrigin')
-                      .then((res) => {
-                        if (res.ok && res.data?.today && typeof res.data.today === 'string') {
-                          console.info(`[GeoOrigin] Refreshed /api/today: ${res.data.today}`);
-                          setTodayDate(res.data.today);
-                          setActiveDate(res.data.today);
-                        } else if (!res.isStaticHostSkipped) {
-                          console.warn(`[GeoOrigin] Refresh /api/today failed (status=${res.status}): ${res.error}`);
-                        }
-                      })
-                      .catch(() => {});
-                  }
-                }}
-              />
+              <Suspense
+                fallback={
+                  <div className="flex min-h-[240px] items-center justify-center rounded-2xl border border-[#E6E2DA] dark:border-[#262B35] bg-white dark:bg-[#191D24] text-xs text-[#6B7280] dark:text-[#9CA3AF]">
+                    {isEn ? 'Loading overview…' : 'Lade Übersicht…'}
+                  </div>
+                }
+              >
+                <NextPuzzleHub
+                  formattedDate={formattedActiveDate}
+                  totalScore={totalScore}
+                  maxPossibleDailyScore={maxPossibleDailyScore}
+                  solvedCount={solvedCount}
+                  streakDays={streakDays}
+                  lang={lang}
+                  onBackToOverview={() => {
+                    setViewMode('overview');
+                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                  }}
+                  onViewSolutions={() => handleGoToRound(0)}
+                  onRefreshToday={() => {
+                    const localBerlin = getFallbackBerlinDate();
+                    console.info(`[GeoOrigin] Refreshing today date (local Berlin=${localBerlin})`);
+                    setTodayDate(localBerlin);
+                    setActiveDate(localBerlin);
+                    if (isBackendApiConfigured()) {
+                      fetchApiJson<{ today?: string }>('/api/today', { method: 'GET' }, 'GeoOrigin')
+                        .then((res) => {
+                          if (res.ok && res.data?.today && typeof res.data.today === 'string') {
+                            console.info(`[GeoOrigin] Refreshed /api/today: ${res.data.today}`);
+                            setTodayDate(res.data.today);
+                            setActiveDate(res.data.today);
+                          } else if (!res.isStaticHostSkipped) {
+                            console.warn(`[GeoOrigin] Refresh /api/today failed (status=${res.status}): ${res.error}`);
+                          }
+                        })
+                        .catch(() => {});
+                    }
+                  }}
+                />
+              </Suspense>
         ) : showOverview ? (
           /* End-of-Day Overview Screen (shown only once all 5 puzzles are finished) */
           <section id="uebersicht" className="relative space-y-4">
             {/* Desktop/Tablet Right-Edge QR Code: immediately visible beside the summary without scrolling */}
             <aside className="hidden min-[920px]:block min-[920px]:absolute min-[920px]:left-[calc(100%+20px)] min-[920px]:top-4 min-[920px]:w-[158px]">
-              <SiteQrCodeCard isDark={theme === 'dark'} compact lang={lang} />
+              <Suspense fallback={null}>
+                <SiteQrCodeCard isDark={theme === 'dark'} compact lang={lang} />
+              </Suspense>
             </aside>
 
             {/* Hero Summary Card */}
@@ -1286,17 +1397,25 @@ export default function App() {
               <div className="my-4 border-t border-[#EFECE4] dark:border-[#262B35]" />
 
               {dayStats ? (
-                <NormalDistributionChart
-                  myScore={totalScore}
-                  mean={dayStats.mean}
-                  stdDev={dayStats.stdDev}
-                  bins={dayStats.bins}
-                  totalPlayers={dayStats.totalPlayers}
-                  rank={dayStats.rank}
-                  betterThanPercent={dayStats.betterThanPercent}
-                  isDark={theme === 'dark'}
-                  lang={lang}
-                />
+                <Suspense
+                  fallback={
+                    <div className="flex h-40 items-center justify-center text-xs text-[#6B7280] dark:text-[#9CA3AF]">
+                      {isEn ? 'Loading distribution…' : 'Verteilung wird geladen…'}
+                    </div>
+                  }
+                >
+                  <NormalDistributionChart
+                    myScore={totalScore}
+                    mean={dayStats.mean}
+                    stdDev={dayStats.stdDev}
+                    bins={dayStats.bins}
+                    totalPlayers={dayStats.totalPlayers}
+                    rank={dayStats.rank}
+                    betterThanPercent={dayStats.betterThanPercent}
+                    isDark={theme === 'dark'}
+                    lang={lang}
+                  />
+                </Suspense>
               ) : statsLoading ? (
                 <div className="flex h-40 items-center justify-center text-xs text-[#6B7280] dark:text-[#9CA3AF]">
                   {isEn ? 'Loading real player statistics…' : 'Echte Spielerdaten werden geladen…'}
@@ -1399,7 +1518,9 @@ export default function App() {
 
             {/* Mobile QR Code fallback inside column on narrow phone screens */}
             <div className="min-[920px]:hidden">
-              <SiteQrCodeCard isDark={theme === 'dark'} lang={lang} />
+              <Suspense fallback={null}>
+                <SiteQrCodeCard isDark={theme === 'dark'} lang={lang} />
+              </Suspense>
             </div>
           </section>
         ) : (
@@ -1417,15 +1538,31 @@ export default function App() {
               />
             )}
 
-            <WorldMap
-              guesses={guesses}
-              targetCountryId={activeInvention.countryId}
-              roundFinished={roundFinished}
-              isDark={theme === 'dark'}
-              lang={lang}
-              stagedCountryId={stagedMapCountry?.id ?? null}
-              onSelectCountryFromMap={(country) => setPendingMapCountry(country)}
-            />
+            <Suspense
+              fallback={
+                <div className="rounded-2xl border border-[#E6E2DA] dark:border-[#262B35] bg-white dark:bg-[#191D24] p-3.5 shadow-2xs">
+                  <div className="mb-2.5 flex items-center justify-between">
+                    <span className="text-xs font-semibold text-[#6B7280] dark:text-[#9CA3AF]">
+                      {isEn ? 'World Map' : 'Weltkarte'}
+                    </span>
+                    <span className="text-[11px] text-[#94A3B8] dark:text-[#64748B]">
+                      {isEn ? 'Loading map…' : 'Karte wird geladen…'}
+                    </span>
+                  </div>
+                  <div className="h-48 sm:h-52 w-full rounded-xl border border-[#E6E2DA] dark:border-[#262B35] bg-[#EEF3F7] dark:bg-[#0F1722] animate-pulse" />
+                </div>
+              }
+            >
+              <WorldMap
+                guesses={guesses}
+                targetCountryId={activeInvention.countryId}
+                roundFinished={roundFinished}
+                isDark={theme === 'dark'}
+                lang={lang}
+                stagedCountryId={stagedMapCountry?.id ?? null}
+                onSelectCountryFromMap={(country) => setPendingMapCountry(country)}
+              />
+            </Suspense>
 
             {/* Combined Invention Card & Guessing Interface for Mobile & Slim Desktop */}
             <div className="rounded-2xl border border-[#E6E2DA] dark:border-[#262B35] bg-white dark:bg-[#191D24] p-4 shadow-2xs space-y-3.5">
@@ -1503,7 +1640,11 @@ export default function App() {
                   pendingMapCountry={pendingMapCountry}
                   lang={lang}
                   keyboardShortcutsEnabled={
-                    !showRulesModal && !showShareModal && !showMetricsDashboard
+                    !showRulesModal &&
+                    !showShareModal &&
+                    !showStatsModal &&
+                    !showPrivacyModal &&
+                    !showMetricsDashboard
                   }
                   onClearPendingMapCountry={() => setPendingMapCountry(null)}
                   onStagedCountryChange={(country) => setStagedMapCountry(country)}
@@ -1950,6 +2091,19 @@ export default function App() {
                     : 'Sobald alle 5 Erfindungen abgeschlossen sind, öffnet sich die Übersichtsseite mit deinem Globalen Rang, der Verteilung echter Teilnehmender, deiner 7-Tage-Serie (die Flamme steigt erst nach Abschluss des heutigen Rätsels), einer spoilerfreien PNG-Ergebnisgrafik und einem Challenge-Link fürs Freundes-Duell (Direktvergleich). Außerdem kannst du die Seite als App auf deinen Startbildschirm legen und ältere Tage übers Archiv nachspielen.'}
                 </p>
               </div>
+
+              {/* Section 5: Desktop Keyboard Shortcuts */}
+              <div className="hidden sm:block rounded-xl border border-[#EFECE4] dark:border-[#262B35] bg-[#FAF9F6] dark:bg-[#111317] p-3.5 space-y-1.5">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-[#16191D] dark:text-[#F8FAFC]">
+                  <Keyboard className="h-3.5 w-3.5 text-[#F59E0B]" />
+                  <span>{isEn ? '5. Desktop Keyboard Shortcuts' : '5. Tastatur-Steuerung am Desktop'}</span>
+                </div>
+                <p className="text-xs">
+                  {isEn
+                    ? 'Press / to focus the country search, ↑/↓ & Enter to pick and confirm a country, 1–5 or ←/→ to switch unlocked rounds, H for an available hint, O for the summary, S for your personal stats, and Esc to close windows.'
+                    : 'Nutze / für die Ländersuche, ↑/↓ & Enter zum Auswählen und Bestätigen, 1–5 oder ←/→ zum Rundenwechsel, H für einen verfügbaren Tipp, O für die Übersicht, S für deine Statistik und Esc zum Schließen.'}
+                </p>
+              </div>
             </div>
 
             {/* Fixed Modal Footer */}
@@ -1967,34 +2121,55 @@ export default function App() {
       )}
 
       {/* Share Result Graphic Modal */}
-      <ShareResultModal
-        isOpen={showShareModal}
-        onClose={() => setShowShareModal(false)}
-        activeDate={activeDate}
-        formattedDate={formattedActiveDate}
-        inventions={inventions}
-        rounds={dayState.rounds}
-        totalScore={totalScore}
-        maxPossibleDailyScore={maxPossibleDailyScore}
-        solvedCount={solvedCount}
-        dayStats={dayStats}
-        streakDays={streakDays}
-        playedLast7Count={playedLast7Count}
-        isDark={theme === 'dark'}
-        lang={lang}
-        fallbackShareText={buildShareText()}
-        onShareAction={(kind) => {
-          if (kind === 'download') {
-            trackMetricEvent('share_downloaded');
-          }
-        }}
-      />
+      {showShareModal && (
+        <Suspense fallback={null}>
+          <ShareResultModal
+            isOpen={showShareModal}
+            onClose={() => setShowShareModal(false)}
+            activeDate={activeDate}
+            formattedDate={formattedActiveDate}
+            inventions={inventions}
+            rounds={dayState.rounds}
+            totalScore={totalScore}
+            maxPossibleDailyScore={maxPossibleDailyScore}
+            solvedCount={solvedCount}
+            dayStats={dayStats}
+            streakDays={streakDays}
+            playedLast7Count={playedLast7Count}
+            isDark={theme === 'dark'}
+            lang={lang}
+            fallbackShareText={buildShareText()}
+            onShareAction={(kind) => {
+              if (kind === 'download') {
+                trackMetricEvent('share_downloaded');
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
-      <PrivacyInfoModal
-        isOpen={showPrivacyModal}
-        onClose={() => setShowPrivacyModal(false)}
-        lang={lang}
-      />
+      {showPrivacyModal && (
+        <Suspense fallback={null}>
+          <PrivacyInfoModal
+            isOpen={showPrivacyModal}
+            onClose={() => setShowPrivacyModal(false)}
+            lang={lang}
+          />
+        </Suspense>
+      )}
+
+      {showStatsModal && (
+        <Suspense fallback={null}>
+          <PlayerStatsModal
+            isOpen={showStatsModal}
+            onClose={() => setShowStatsModal(false)}
+            todayDate={todayDate}
+            playedDates={playedDates}
+            liveDayState={dayState}
+            lang={lang}
+          />
+        </Suspense>
+      )}
 
       <OfflineIndicator lang={lang} />
     </div>
