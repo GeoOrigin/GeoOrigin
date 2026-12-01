@@ -21,6 +21,7 @@ import { AppLanguage, formatNumberLocale } from '../i18n/translations';
 import { onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
 import { auth, googleAuthProvider } from '../lib/firebase';
 import { AdminMetricsData, fetchAdminMetricsFirestore } from '../lib/firestoreStats';
+import { fetchApiJson, isBackendApiConfigured } from '../utils/api';
 
 interface OwnerMetricsDashboardProps {
   adminToken: string | null;
@@ -48,10 +49,6 @@ function formatCompactDay(dateStr: string, lang: AppLanguage): string {
 
 function isFirebaseJwtToken(token: string | null): boolean {
   return Boolean(token && token.split('.').length === 3);
-}
-
-function isStaticGitHubHost(): boolean {
-  return typeof window !== 'undefined' && window.location.hostname.endsWith('github.io');
 }
 
 export const OwnerMetricsDashboard: React.FC<OwnerMetricsDashboardProps> = ({
@@ -84,7 +81,8 @@ export const OwnerMetricsDashboard: React.FC<OwnerMetricsDashboardProps> = ({
 
   const loadStatus = useCallback(async () => {
     setStatusLoading(true);
-    if (isStaticGitHubHost()) {
+    if (!isBackendApiConfigured()) {
+      console.info('[GeoOrigin Admin] Static host without external backend API; enabling Google Sign-In + Firestore.');
       setServerAuthAvailable(false);
       setStatus(null);
       setStatusLoading(false);
@@ -96,16 +94,21 @@ export const OwnerMetricsDashboard: React.FC<OwnerMetricsDashboardProps> = ({
       if (adminToken) {
         headers.Authorization = `Bearer ${adminToken}`;
       }
-      const res = await fetch('/api/admin/status', { headers });
-      const contentType = res.headers.get('content-type') || '';
-      if (res.ok && contentType.includes('application/json')) {
-        const data = (await res.json()) as AdminStatusResponse;
+      const res = await fetchApiJson<AdminStatusResponse>(
+        '/api/admin/status',
+        { headers },
+        'GeoOrigin Admin'
+      );
+      if (res.ok && res.data) {
         setServerAuthAvailable(true);
-        setStatus(data);
-        if (adminToken && !isFirebaseJwtToken(adminToken) && !data.authenticated) {
+        setStatus(res.data);
+        if (adminToken && !isFirebaseJwtToken(adminToken) && !res.data.authenticated) {
           onSetAdminToken(null);
         }
       } else {
+        console.warn(
+          `[GeoOrigin Admin] /api/admin/status unavailable (status=${res.status}, html=${res.isHtmlFallback}, cors=${res.isCorsOrNetworkError}): ${res.error}`
+        );
         setServerAuthAvailable(false);
         setStatus(null);
       }
@@ -138,8 +141,11 @@ export const OwnerMetricsDashboard: React.FC<OwnerMetricsDashboardProps> = ({
       setMetricsLoading(true);
       setMetricsError(null);
 
-      // Prefer serverless Firestore metrics whenever authenticated via Firebase Google Auth
-      if (auth.currentUser || isFirebaseJwtToken(tokenToUse)) {
+      // Prefer serverless Firestore metrics only for Firebase JWT tokens (or static GitHub Pages)
+      if (
+        isFirebaseJwtToken(tokenToUse) ||
+        (serverAuthAvailable === false && Boolean(auth.currentUser))
+      ) {
         try {
           const data = await fetchAdminMetricsFirestore();
           setMetrics(data);
@@ -169,15 +175,18 @@ export const OwnerMetricsDashboard: React.FC<OwnerMetricsDashboardProps> = ({
       }
 
       try {
-        const res = await fetch('/api/admin/metrics', {
-          headers: { Authorization: `Bearer ${tokenToUse}` },
-        });
+        const res = await fetchApiJson<AdminMetricsResponse>(
+          '/api/admin/metrics',
+          {
+            headers: { Authorization: `Bearer ${tokenToUse}` },
+          },
+          'GeoOrigin Admin'
+        );
         if (res.status === 401 || res.status === 403) {
-          const errBody = (await res.json().catch(() => ({}))) as { error?: string };
           onSetAdminToken(null);
           setMetrics(null);
           setAuthError(
-            errBody.error ||
+            res.error ||
               (res.status === 403
                 ? isEn
                   ? 'This Google account is not authorized as owner.'
@@ -188,18 +197,17 @@ export const OwnerMetricsDashboard: React.FC<OwnerMetricsDashboardProps> = ({
           );
           return;
         }
-        if (!res.ok) {
-          throw new Error('HTTP error');
+        if (!res.ok || !res.data) {
+          throw new Error(res.error || 'HTTP error');
         }
-        const data = (await res.json()) as AdminMetricsResponse;
-        setMetrics(data);
+        setMetrics(res.data);
       } catch {
         setMetricsError(isEn ? 'Failed to load metrics.' : 'Metriken konnten nicht geladen werden.');
       } finally {
         setMetricsLoading(false);
       }
     },
-    [isEn, onSetAdminToken]
+    [isEn, onSetAdminToken, serverAuthAvailable]
   );
 
   useEffect(() => {
@@ -241,19 +249,26 @@ export const OwnerMetricsDashboard: React.FC<OwnerMetricsDashboardProps> = ({
     setAuthSubmitting(true);
     try {
       const endpoint = isFirstRunSetup ? '/api/admin/claim' : '/api/admin/login';
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password }),
-      });
-      const data = (await res.json().catch(() => ({}))) as { token?: string; error?: string };
-      if (!res.ok || !data.token) {
-        setAuthError(data.error || (isEn ? 'Sign-in failed.' : 'Anmeldung fehlgeschlagen.'));
+      const res = await fetchApiJson<{ token?: string; error?: string }>(
+        endpoint,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password }),
+        },
+        'GeoOrigin Admin'
+      );
+      if (!res.ok || !res.data?.token) {
+        setAuthError(res.error || (isEn ? 'Sign-in failed.' : 'Anmeldung fehlgeschlagen.'));
         return;
       }
       setPassword('');
       setConfirmPassword('');
-      onSetAdminToken(data.token);
+      if (auth.currentUser) {
+        signOut(auth).catch(() => {});
+        setGoogleUserEmail(null);
+      }
+      onSetAdminToken(res.data.token);
       await loadStatus();
     } catch {
       setAuthError(isEn ? 'Server unreachable.' : 'Server nicht erreichbar.');
@@ -305,10 +320,14 @@ export const OwnerMetricsDashboard: React.FC<OwnerMetricsDashboardProps> = ({
 
   const handleLogout = async () => {
     if (adminToken && serverAuthAvailable) {
-      fetch('/api/admin/logout', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${adminToken}` },
-      }).catch(() => {});
+      fetchApiJson(
+        '/api/admin/logout',
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${adminToken}` },
+        },
+        'GeoOrigin Admin'
+      ).catch(() => {});
     }
     signOut(auth).catch(() => {});
     setGoogleUserEmail(null);

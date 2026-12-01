@@ -76,10 +76,13 @@ import {
   submitDayStatsFirestore,
   trackEventFirestore,
 } from './lib/firestoreStats';
-
-function isStaticGitHubHost(): boolean {
-  return typeof window !== 'undefined' && window.location.hostname.endsWith('github.io');
-}
+import {
+  fetchApiJson,
+  getNormalizedBasePath,
+  hasExternalApiBase,
+  isBackendApiConfigured,
+  isStaticGitHubHost,
+} from './utils/api';
 
 const MAX_ATTEMPTS = 7;
 const STORAGE_DAY_PREFIX = 'erfunden_wo_day_v1_';
@@ -439,22 +442,40 @@ export default function App() {
 
   // Sync server today date once on load (preserving activeDate if user launched from a duel link for another day)
   useEffect(() => {
-    if (isStaticGitHubHost()) return;
     let mounted = true;
-    fetch('/api/today')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (mounted && data?.today && typeof data.today === 'string') {
-          setTodayDate(data.today);
+    const host = typeof window !== 'undefined' ? window.location.host : 'ssr';
+    const basePath = getNormalizedBasePath() || '/';
+    console.info(
+      `[GeoOrigin] Startup date sync: host=${host}, basePath=${basePath}, staticGitHub=${isStaticGitHubHost()}, externalApi=${hasExternalApiBase()}, fallbackBerlinDate=${getFallbackBerlinDate()}`
+    );
+
+    if (!isBackendApiConfigured()) {
+      console.info(
+        `[GeoOrigin] Static GitHub Pages host detected without external backend; using client Berlin date (${getFallbackBerlinDate()}) and Firestore directly.`
+      );
+      return;
+    }
+
+    fetchApiJson<{ today?: string }>('/api/today', { method: 'GET' }, 'GeoOrigin')
+      .then((res) => {
+        if (!mounted) return;
+        if (res.ok && res.data?.today && typeof res.data.today === 'string') {
+          console.info(`[GeoOrigin] /api/today synced from ${res.url}: ${res.data.today}`);
+          setTodayDate(res.data.today);
           if (!initialUrlDuelRef.current) {
-            setActiveDate(data.today);
+            setActiveDate(res.data.today);
           }
-          setPlayedDates(reconcilePlayedDates(data.today));
+          setPlayedDates(reconcilePlayedDates(res.data.today));
+        } else {
+          console.warn(
+            `[GeoOrigin] /api/today unavailable (status=${res.status}, url=${res.url || 'none'}, error=${res.error || 'empty'}); keeping local Berlin date ${getFallbackBerlinDate()}.`
+          );
         }
       })
-      .catch(() => {
-        // offline/local fallback works seamlessly
+      .catch((err) => {
+        console.warn('[GeoOrigin] /api/today sync threw unexpectedly; keeping local Berlin date.', err);
       });
+
     return () => {
       mounted = false;
     };
@@ -492,25 +513,41 @@ export default function App() {
           inventionId,
           device,
           theme,
-        }).catch(() => {});
+        }).catch((err) => {
+          console.warn(`[GeoOrigin] Firestore analytics track(${event}) warning:`, err);
+        });
 
-        if (!isStaticGitHubHost()) {
-          fetch('/api/track', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              event,
-              date: activeDate,
-              visitorId: playerId,
-              inventionId,
-              device,
-              theme,
-            }),
-            keepalive: true,
-          }).catch(() => {});
+        if (isBackendApiConfigured()) {
+          fetchApiJson<{ ok?: boolean }>(
+            '/api/track',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                event,
+                date: activeDate,
+                visitorId: playerId,
+                inventionId,
+                device,
+                theme,
+              }),
+              keepalive: true,
+            },
+            'GeoOrigin'
+          )
+            .then((res) => {
+              if (!res.ok && !res.isStaticHostSkipped) {
+                console.warn(
+                  `[GeoOrigin] /api/track(${event}) returned status=${res.status}: ${res.error}`
+                );
+              }
+            })
+            .catch((err) => {
+              console.warn(`[GeoOrigin] /api/track(${event}) failed:`, err);
+            });
         }
-      } catch {
-        // non-blocking analytics
+      } catch (err) {
+        console.warn('[GeoOrigin] trackMetricEvent unexpected error:', err);
       }
     },
     [activeDate, playerId, theme]
@@ -617,6 +654,9 @@ export default function App() {
 
     let cancelled = false;
     setStatsLoading(true);
+    console.info(
+      `[GeoOrigin] Submitting day result: date=${activeDate}, score=${totalScore}, attempts=${totalAttemptsUsed}, solved=${solvedCount}/5, backendConfigured=${isBackendApiConfigured()}`
+    );
 
     submitDayStatsFirestore({
       date: activeDate,
@@ -627,13 +667,21 @@ export default function App() {
     })
       .then((stats) => {
         if (!cancelled && stats) {
+          console.info(
+            `[GeoOrigin] Firestore ranking loaded: rank=#${stats.rank}/${stats.totalPlayers}, betterThan=${stats.betterThanPercent}%`
+          );
           setDayStats(stats);
+          return true;
         }
+        console.warn('[GeoOrigin] Firestore submitDayStats returned null for date:', activeDate);
+        return false;
       })
-      .catch(() => {
-        // Fallback to backend API if available on non-static host
-        if (!isStaticGitHubHost()) {
-          return fetch('/api/submit-day', {
+      .catch(async (fsErr) => {
+        console.warn('[GeoOrigin] Firestore submitDayStats failed; attempting backend fallback:', fsErr);
+        if (!isBackendApiConfigured()) return false;
+        const apiRes = await fetchApiJson<DayStatsResponse>(
+          '/api/submit-day',
+          {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -643,32 +691,51 @@ export default function App() {
               totalAttempts: totalAttemptsUsed,
               solvedCount,
             }),
-          })
-            .then((r) => (r.ok ? r.json() : null))
-            .then((stats: DayStatsResponse | null) => {
-              if (!cancelled && stats) {
-                setDayStats(stats);
-              }
-            })
-            .catch(() => {});
+          },
+          'GeoOrigin'
+        );
+        if (!cancelled && apiRes.ok && apiRes.data) {
+          console.info(
+            `[GeoOrigin] Backend /api/submit-day fallback succeeded from ${apiRes.url}: rank=#${apiRes.data.rank}/${apiRes.data.totalPlayers}`
+          );
+          setDayStats(apiRes.data);
+          return true;
         }
+        console.error(
+          `[GeoOrigin] Backend /api/submit-day fallback failed (status=${apiRes.status}, cors=${apiRes.isCorsOrNetworkError}, html=${apiRes.isHtmlFallback}): ${apiRes.error}`
+        );
+        return false;
       })
       .finally(() => {
         if (!cancelled) setStatsLoading(false);
       });
 
-    if (!isStaticGitHubHost()) {
-      fetch('/api/submit-day', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          date: activeDate,
-          playerId,
-          totalScore,
-          totalAttempts: totalAttemptsUsed,
-          solvedCount,
-        }),
-      }).catch(() => {});
+    if (isBackendApiConfigured()) {
+      fetchApiJson<DayStatsResponse>(
+        '/api/submit-day',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            date: activeDate,
+            playerId,
+            totalScore,
+            totalAttempts: totalAttemptsUsed,
+            solvedCount,
+          }),
+        },
+        'GeoOrigin'
+      )
+        .then((res) => {
+          if (res.ok && res.data) {
+            console.info(`[GeoOrigin] Backend /api/submit-day mirror synced via ${res.url}`);
+          } else if (!res.isStaticHostSkipped) {
+            console.warn(
+              `[GeoOrigin] Backend /api/submit-day mirror skipped/failed (status=${res.status}): ${res.error}`
+            );
+          }
+        })
+        .catch(() => {});
     }
 
     return () => {
@@ -1146,15 +1213,18 @@ export default function App() {
                 onViewSolutions={() => handleGoToRound(0)}
                 onRefreshToday={() => {
                   const localBerlin = getBerlinTodayDate();
+                  console.info(`[GeoOrigin] Refreshing today date (local Berlin=${localBerlin})`);
                   setTodayDate(localBerlin);
                   setActiveDate(localBerlin);
-                  if (!isStaticGitHubHost()) {
-                    fetch('/api/today')
-                      .then((res) => (res.ok ? res.json() : null))
-                      .then((data) => {
-                        if (data?.today && typeof data.today === 'string') {
-                          setTodayDate(data.today);
-                          setActiveDate(data.today);
+                  if (isBackendApiConfigured()) {
+                    fetchApiJson<{ today?: string }>('/api/today', { method: 'GET' }, 'GeoOrigin')
+                      .then((res) => {
+                        if (res.ok && res.data?.today && typeof res.data.today === 'string') {
+                          console.info(`[GeoOrigin] Refreshed /api/today: ${res.data.today}`);
+                          setTodayDate(res.data.today);
+                          setActiveDate(res.data.today);
+                        } else if (!res.isStaticHostSkipped) {
+                          console.warn(`[GeoOrigin] Refresh /api/today failed (status=${res.status}): ${res.error}`);
                         }
                       })
                       .catch(() => {});

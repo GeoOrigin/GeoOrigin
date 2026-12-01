@@ -1,4 +1,7 @@
 import crypto from 'crypto';
+import dotenv from 'dotenv';
+import fs from 'fs';
+import path from 'path';
 import type { NextFunction, Request, Response } from 'express';
 import type { DecodedIdToken } from 'firebase-admin/auth';
 import { getOrCreateUser } from '../db/repository.ts';
@@ -21,6 +24,55 @@ export interface AuthRequest extends Request {
 }
 
 const revokedTokenIds = new Set<string>();
+const failedAuthAttempts = new Map<string, { count: number; resetAt: number }>();
+
+function readPasscodeFromDotEnvFile(filePath: string): string {
+  try {
+    if (!fs.existsSync(filePath)) return '';
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const parsed = dotenv.parse(raw);
+    return (parsed.ADMIN_PASSCODE || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+export function getConfiguredAdminPasscode(): string {
+  const direct = (process.env.ADMIN_PASSCODE || '').trim();
+  if (direct.length > 0) return direct;
+
+  const rootDir = process.cwd();
+  const fromDotEnv = readPasscodeFromDotEnvFile(path.join(rootDir, '.env'));
+  if (fromDotEnv.length > 0) return fromDotEnv;
+
+  const fromDotEnvLocal = readPasscodeFromDotEnvFile(path.join(rootDir, '.env.local'));
+  if (fromDotEnvLocal.length > 0) return fromDotEnvLocal;
+
+  return '';
+}
+
+export function constantTimeStringMatch(a: string, b: string): boolean {
+  const digestA = crypto.createHash('sha256').update(a).digest();
+  const digestB = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(digestA, digestB);
+}
+
+export function checkAuthRateLimit(ip: string): boolean {
+  const now = Date.now();
+  const entry = failedAuthAttempts.get(ip);
+  if (!entry || entry.resetAt <= now) return true;
+  return entry.count < 15;
+}
+
+export function recordFailedAuthAttempt(ip: string): void {
+  const now = Date.now();
+  const entry = failedAuthAttempts.get(ip);
+  if (!entry || entry.resetAt <= now) {
+    failedAuthAttempts.set(ip, { count: 1, resetAt: now + 10 * 60 * 1000 });
+  } else {
+    entry.count++;
+  }
+}
 
 export function extractBearerToken(req: Request): string | null {
   const header = req.headers.authorization;
@@ -28,6 +80,14 @@ export function extractBearerToken(req: Request): string | null {
   if (!header.startsWith('Bearer ')) return null;
   const token = header.slice(7).trim();
   return token.length > 0 ? token : null;
+}
+
+export function extractAdminPasscodeHeader(req: Request): string | null {
+  const raw = req.headers['x-admin-passcode'];
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > 128) return null;
+  return trimmed;
 }
 
 export function issueAdminToken(): string {
@@ -107,7 +167,25 @@ export async function extractOptionalFirebaseUser(req: Request): Promise<Decoded
 
 export async function resolveOwnerAuth(
   req: Request
-): Promise<{ ok: true; mode: 'env' | 'claimed' | 'google'; user?: DecodedIdToken } | { ok: false; status: 401 | 403; error: string }> {
+): Promise<
+  | { ok: true; mode: 'env' | 'claimed' | 'google'; user?: DecodedIdToken }
+  | { ok: false; status: 401 | 403 | 429; error: string }
+> {
+  const envPasscode = getConfiguredAdminPasscode();
+  const clientIp = req.ip || 'unknown';
+
+  const passcodeHeader = extractAdminPasscodeHeader(req);
+  if (passcodeHeader) {
+    if (!checkAuthRateLimit(clientIp)) {
+      return { ok: false, status: 429, error: 'Zu viele Fehlversuche. Bitte kurz warten.' };
+    }
+    if (envPasscode.length > 0 && constantTimeStringMatch(passcodeHeader, envPasscode)) {
+      return { ok: true, mode: 'env' };
+    }
+    recordFailedAuthAttempt(clientIp);
+    return { ok: false, status: 401, error: 'Ungültiger Admin-Passcode.' };
+  }
+
   const token = extractBearerToken(req);
   if (!token) {
     return { ok: false, status: 401, error: 'Nicht autorisiert' };
@@ -115,7 +193,6 @@ export async function resolveOwnerAuth(
 
   const localPayload = verifyAdminToken(token);
   if (localPayload) {
-    const envPasscode = (process.env.ADMIN_PASSCODE || '').trim();
     return {
       ok: true,
       mode: envPasscode.length > 0 ? 'env' : 'claimed',
@@ -143,6 +220,16 @@ export async function resolveOwnerAuth(
     } catch {
       return { ok: false, status: 401, error: 'Ungültiges oder abgelaufenes Token' };
     }
+  }
+
+  if (envPasscode.length > 0) {
+    if (!checkAuthRateLimit(clientIp)) {
+      return { ok: false, status: 429, error: 'Zu viele Fehlversuche. Bitte kurz warten.' };
+    }
+    if (constantTimeStringMatch(token, envPasscode)) {
+      return { ok: true, mode: 'env' };
+    }
+    recordFailedAuthAttempt(clientIp);
   }
 
   return { ok: false, status: 401, error: 'Nicht autorisiert' };

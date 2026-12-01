@@ -1,6 +1,6 @@
+import 'dotenv/config';
 import crypto from 'crypto';
 import express from 'express';
-import type { Request } from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -15,9 +15,13 @@ import {
 } from './src/db/repository.ts';
 import type { TrackEventName } from './src/db/repository.ts';
 import {
+  checkAuthRateLimit,
+  constantTimeStringMatch,
   extractBearerToken,
   extractOptionalFirebaseUser,
+  getConfiguredAdminPasscode,
   issueAdminToken,
+  recordFailedAuthAttempt,
   requireOwnerAuth,
   resolveOwnerAuth,
   revokeAdminToken,
@@ -57,12 +61,6 @@ function hashVisitorId(visitorId: string): string {
     .slice(0, 16);
 }
 
-function constantTimeStringMatch(a: string, b: string): boolean {
-  const digestA = crypto.createHash('sha256').update(a).digest();
-  const digestB = crypto.createHash('sha256').update(b).digest();
-  return crypto.timingSafeEqual(digestA, digestB);
-}
-
 function verifyPasswordAgainstScrypt(
   password: string,
   record: { salt: string; hash: string }
@@ -74,25 +72,6 @@ function verifyPasswordAgainstScrypt(
     return crypto.timingSafeEqual(derived, stored);
   } catch {
     return false;
-  }
-}
-
-const failedAuthAttempts = new Map<string, { count: number; resetAt: number }>();
-
-function checkAuthRateLimit(ip: string): boolean {
-  const now = Date.now();
-  const entry = failedAuthAttempts.get(ip);
-  if (!entry || entry.resetAt <= now) return true;
-  return entry.count < 15;
-}
-
-function recordFailedAuthAttempt(ip: string): void {
-  const now = Date.now();
-  const entry = failedAuthAttempts.get(ip);
-  if (!entry || entry.resetAt <= now) {
-    failedAuthAttempts.set(ip, { count: 1, resetAt: now + 10 * 60 * 1000 });
-  } else {
-    entry.count++;
   }
 }
 
@@ -173,15 +152,70 @@ function computeRealDistributionStats(scores: number[]) {
   };
 }
 
+function getAllowedCorsOrigins(): Set<string> {
+  const allowed = new Set<string>([
+    'https://geoorigin.github.io',
+    'https://ais-dev-iablicqp3d7vzp2uzmsgnm-1017868871225.europe-west2.run.app',
+    'https://ais-pre-iablicqp3d7vzp2uzmsgnm-1017868871225.europe-west2.run.app',
+    'http://localhost:3000',
+    'http://127.0.0.1:3000',
+  ]);
+  const appUrl = (process.env.APP_URL || '').trim();
+  if (appUrl) {
+    try {
+      allowed.add(new URL(appUrl).origin);
+    } catch {
+      // ignore invalid APP_URL
+    }
+  }
+  const extra = (process.env.CORS_ORIGINS || '').trim();
+  if (extra) {
+    for (const part of extra.split(',')) {
+      const cleaned = part.trim();
+      if (!cleaned) continue;
+      try {
+        allowed.add(new URL(cleaned).origin);
+      } catch {
+        // ignore invalid origin entry
+      }
+    }
+  }
+  return allowed;
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '32kb' }));
 
-  app.get('/api/today', (_req, res) => {
+  const allowedCorsOrigins = getAllowedCorsOrigins();
+  const apiRouter = express.Router();
+
+  apiRouter.use((req, res, next) => {
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    if (origin && allowedCorsOrigins.has(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, X-Admin-Passcode'
+      );
+      res.setHeader('Access-Control-Max-Age', '600');
+    }
+    if (req.method === 'OPTIONS') {
+      res.status(origin && !allowedCorsOrigins.has(origin) ? 403 : 204).end();
+      return;
+    }
+    next();
+  });
+
+  apiRouter.get('/today', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     res.json({ today: getBerlinToday() });
   });
 
-  app.get('/api/stats', async (req, res) => {
+  apiRouter.get('/stats', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     try {
       const date =
         typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
@@ -207,7 +241,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/submit-day', async (req, res) => {
+  apiRouter.post('/submit-day', async (req, res) => {
     try {
       const { date, playerId, totalScore, totalAttempts, solvedCount } = req.body ?? {};
       const targetDate =
@@ -257,7 +291,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/track', async (req, res) => {
+  apiRouter.post('/track', async (req, res) => {
     try {
       const { event, date, visitorId, deviceType, theme, inventionId } = req.body ?? {};
       if (typeof event !== 'string' || !VALID_TRACK_EVENTS.has(event as TrackEventName)) {
@@ -292,10 +326,16 @@ async function startServer() {
     }
   });
 
+  // Never cache owner auth or metrics responses
+  apiRouter.use('/admin', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
+
   // Owner auth status (never returns any secrets)
-  app.get('/api/admin/status', async (req, res) => {
+  apiRouter.get('/admin/status', async (req, res) => {
     try {
-      const envPasscode = (process.env.ADMIN_PASSCODE || '').trim();
+      const envPasscode = getConfiguredAdminPasscode();
       const configured = envPasscode.length > 0;
       const credential = await getAdminCredential();
       const claimed = Boolean(credential?.hash);
@@ -313,7 +353,7 @@ async function startServer() {
   });
 
   // One-time first-run owner passcode setup when ADMIN_PASSCODE env var is not configured
-  app.post('/api/admin/claim', async (req, res) => {
+  apiRouter.post('/admin/claim', async (req, res) => {
     try {
       const clientIp = req.ip || 'unknown';
       if (!checkAuthRateLimit(clientIp)) {
@@ -321,7 +361,7 @@ async function startServer() {
         return;
       }
 
-      const envPasscode = (process.env.ADMIN_PASSCODE || '').trim();
+      const envPasscode = getConfiguredAdminPasscode();
       const existing = await getAdminCredential();
       if (envPasscode.length > 0 || existing?.hash) {
         res.status(403).json({ error: 'Ein Passwort ist bereits eingerichtet.' });
@@ -350,7 +390,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/admin/login', async (req, res) => {
+  apiRouter.post('/admin/login', async (req, res) => {
     try {
       const clientIp = req.ip || 'unknown';
       if (!checkAuthRateLimit(clientIp)) {
@@ -364,7 +404,7 @@ async function startServer() {
         return;
       }
 
-      const envPasscode = (process.env.ADMIN_PASSCODE || '').trim();
+      const envPasscode = getConfiguredAdminPasscode();
       let valid = false;
 
       if (envPasscode.length > 0) {
@@ -392,7 +432,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/admin/logout', (req, res) => {
+  apiRouter.post('/admin/logout', (req, res) => {
     const token = extractBearerToken(req);
     if (token) {
       revokeAdminToken(token);
@@ -400,7 +440,7 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.get('/api/admin/metrics', requireOwnerAuth, async (req: AuthRequest, res) => {
+  apiRouter.get('/admin/metrics', requireOwnerAuth, async (req: AuthRequest, res) => {
     try {
       const today = getBerlinToday();
       const snapshot = await getAdminMetricsSnapshot();
@@ -547,6 +587,12 @@ async function startServer() {
       res.status(500).json({ error: 'Metriken konnten nicht geladen werden.' });
     }
   });
+
+  apiRouter.use((_req, res) => {
+    res.status(404).json({ error: 'API-Route nicht gefunden.' });
+  });
+
+  app.use(['/api', '/GeoOrigin/api'], apiRouter);
 
   const PUBLIC_ORIGIN = 'https://geoorigin.github.io/GeoOrigin';
 

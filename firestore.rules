@@ -158,8 +158,7 @@ service cloud.firestore {
     match /dailyDays/{date}/submissions/{playerId} {
       allow get: if isValidDateId(date) && isValidId(playerId);
       allow list: if isValidDateId(date) &&
-        resource.data.date == date &&
-        resource.data.totalScore is int;
+        resource.data.date == date;
       allow create: if isValidDateId(date) &&
         isValidId(playerId) &&
         isValidDailySubmission(incoming(), date, playerId);
